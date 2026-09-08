@@ -29,6 +29,8 @@ def _key_mints():
 
 __all__ = [
     'cached_proof_obligation_id',
+    'get_state_body', 'get_state_checkpoint', 'get_state_checkpoint_batch',
+    'put_state_body', 'put_state_checkpoint',
     'get_state', 'get_state_batch', 'get_state_only',
     'get_state_payload_bytes', 'get_state_payload_batch', 'put_state',
 ]
@@ -47,28 +49,47 @@ def cached_proof_obligation_id(data: bytes) -> str:
     return proof_obligation_id(data)
 
 
-def get_state(serialized_state_key: bytes, state_cache):
+def _decode_state_body(payload):
+    return pickle.loads(zlib.decompress(payload)) if payload else None
+
+
+def _decode_state_checkpoint(state_payload, iterator_payload, state_cache, *,
+                             hydrate_iterator):
+    """Bind the saved cursor before optionally restoring its native terms."""
+    state = _decode_state_body(state_payload)
+    if state is None:
+        return None
+    iterator = _decode_state_body(iterator_payload)
+    binder = getattr(state, "bind_iterator_checkpoint", None)
+    if callable(binder):
+        binder(iterator)
+    else:
+        state.iterator = iterator
+    if hydrate_iterator and state.iterator:
+        state.iterator.deserialize(state_cache)
+    return state
+
+
+def get_state_checkpoint(serialized_state_key: bytes, state_cache, *,
+                         hydrate_iterator: bool = False):
+    """Read the State and saved cursor together; native hydration is explicit."""
     state_key_from_id, coi_key_name, *_ = _key_mints()
     proof_obligation_id = cached_proof_obligation_id(serialized_state_key)
     pipe = state_cache.redis_runtime.pipeline()
     pipe.get(state_key_from_id(proof_obligation_id))
     pipe.get(coi_key_name(proof_obligation_id))
     serialized_state, serialized_coi = pipe.execute()
-    if serialized_state:
-        state = pickle.loads(zlib.decompress(serialized_state))
-        iterator = None
-        if serialized_coi:
-            iterator = pickle.loads(zlib.decompress(serialized_coi))
-        binder = getattr(state, "bind_iterator_checkpoint", None)
-        if callable(binder):
-            binder(iterator)
-        else:
-            state.iterator = iterator
-        if state.iterator:
-            state.iterator.deserialize(state_cache)
-        return state
-    else:
-        return None
+    return _decode_state_checkpoint(
+        serialized_state, serialized_coi, state_cache,
+        hydrate_iterator=hydrate_iterator,
+    )
+
+
+def get_state(serialized_state_key: bytes, state_cache):
+    """Compatibility entry point for a checkpoint with native cursor terms."""
+    return get_state_checkpoint(
+        serialized_state_key, state_cache, hydrate_iterator=True,
+    )
 
 
 def get_state_batch(serialized_keys, state_cache):
@@ -79,6 +100,14 @@ def get_state_batch(serialized_keys, state_cache):
     :func:`get_state` in a loop when you already have the full key set —
     collapses ``2*N`` round-trips to one pipeline.
     """
+    return get_state_checkpoint_batch(
+        serialized_keys, state_cache, hydrate_iterator=True,
+    )
+
+
+def get_state_checkpoint_batch(serialized_keys, state_cache, *,
+                               hydrate_iterator: bool = False):
+    """Read checkpoints in one transaction using the scalar checkpoint codec."""
     if not serialized_keys:
         return {}
     state_key_from_id, coi_key_name, *_ = _key_mints()
@@ -91,35 +120,24 @@ def get_state_batch(serialized_keys, state_cache):
     raw = pipe.execute()
     out = {}
     for i, key in enumerate(keys):
-        ser_state = raw[2 * i]
-        ser_coi = raw[2 * i + 1]
-        if not ser_state:
-            out[key] = None
-            continue
-        state = pickle.loads(zlib.decompress(ser_state))
-        iterator = None
-        if ser_coi:
-            iterator = pickle.loads(zlib.decompress(ser_coi))
-        binder = getattr(state, "bind_iterator_checkpoint", None)
-        if callable(binder):
-            binder(iterator)
-        else:
-            state.iterator = iterator
-        if state.iterator:
-            state.iterator.deserialize(state_cache)
-        out[key] = state
+        out[key] = _decode_state_checkpoint(
+            raw[2 * i], raw[2 * i + 1], state_cache,
+            hydrate_iterator=hydrate_iterator,
+        )
     return out
 
 
-def get_state_only(serialized_state_key: bytes, state_cache):
+def get_state_body(serialized_state_key: bytes, state_cache):
+    """Read State metadata independently of its saved execution cursor."""
     state_key_from_id, *_ = _key_mints()
     proof_obligation_id = cached_proof_obligation_id(serialized_state_key)
     serialized_state = state_cache.redis_runtime.get(state_key_from_id(proof_obligation_id))
-    if serialized_state:
-        state = pickle.loads(zlib.decompress(serialized_state))
-        return state
-    else:
-        return None
+    return _decode_state_body(serialized_state)
+
+
+def get_state_only(serialized_state_key: bytes, state_cache):
+    """Compatibility entry point for a State-body read."""
+    return get_state_body(serialized_state_key, state_cache)
 
 
 def get_state_payload_bytes(serialized_state_key: bytes, state_cache):
@@ -190,7 +208,25 @@ def get_state_payload_batch(serialized_keys, state_cache):
     return result
 
 
-def put_state(serialized_state_key: bytes, state, state_cache):
+def put_state_body(serialized_state_key: bytes, state, state_cache):
+    """Write metadata and its native identity while preserving cursor bytes."""
+    from src.state.state_store import (
+        enqueue_canonical_state_body_write,
+        prepare_canonical_state_body_write,
+    )
+
+    prepared = prepare_canonical_state_body_write(
+        cached_proof_obligation_id(serialized_state_key),
+        serialized_state_key,
+        state,
+    )
+    pipe = state_cache.redis_runtime.pipeline()
+    enqueue_canonical_state_body_write(pipe, prepared)
+    pipe.execute()
+
+
+def put_state_checkpoint(serialized_state_key: bytes, state, state_cache):
+    """Atomically replace the State body, cursor, and native identity index."""
     proof_obligation_id = cached_proof_obligation_id(serialized_state_key)
     from src.state.state_store import (
         enqueue_canonical_state_checkpoint_write,
@@ -212,6 +248,11 @@ def put_state(serialized_state_key: bytes, state, state_cache):
     pipe = state_cache.redis_runtime.pipeline()
     enqueue_canonical_state_checkpoint_write(pipe, prepared_state)
     pipe.execute()
+
+
+def put_state(serialized_state_key: bytes, state, state_cache):
+    """Compatibility entry point for a complete State/cursor checkpoint."""
+    return put_state_checkpoint(serialized_state_key, state, state_cache)
 
 
 def _find_unpicklable(obj, path="root", _visited=None, _depth=0):
