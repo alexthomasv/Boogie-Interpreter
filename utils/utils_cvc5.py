@@ -507,6 +507,36 @@ def cvc5_to_boogie_ast(
         if value_kind == Kind.BITVECTOR_ZERO_EXTEND and value_n == 1:
             return _unsigned_bv(value[0], value_depth + 1)
         bitwise_arity = _INT_ENC_BITWISE_ARITY.get(value_kind)
+        if (value_kind in {Kind.BITVECTOR_AND, Kind.BITVECTOR_OR, Kind.BITVECTOR_XOR}
+                and value_n >= 2 and (value_n != 2 or
+                    (value_kind, value.getSort().getBitVectorSize())
+                    not in _INT_ENC_BITWISE_BOOGIE_BY_KIND_WIDTH)):
+            # Simplifier-created slices need not have a source-language width.
+            # Apply an existing intrinsic to zero-extended unsigned chunks. AND,
+            # OR and XOR preserve those high zero bits, so each chunk is exact.
+            width = value.getSort().getBitVectorSize()
+            widths = sorted(w for (kind_, w) in _INT_ENC_BITWISE_BOOGIE_BY_KIND_WIDTH
+                            if kind_ == value_kind)
+            values = [_unsigned_bv(value[i], value_depth + 1) for i in range(value_n)]
+            result = None
+            for low in range(0, width, widths[-1]):
+                chunk_width = min(width - low, widths[-1])
+                carrier = next(w for w in widths if w >= chunk_width)
+                operands = []
+                for source in values:
+                    part = source.clone()
+                    if low:
+                        part = BinaryExpression(lhs=part, op="/", rhs=IntegerLiteral(1 << low))
+                    operands.append(BinaryExpression(lhs=part, op="%", rhs=IntegerLiteral(1 << chunk_width)))
+                chunk = operands[0]
+                for operand in operands[1:]:
+                    chunk = FunctionApplication(function=FunctionIdentifier(
+                        name=_INT_ENC_BITWISE_BOOGIE_BY_KIND_WIDTH[(value_kind, carrier)]),
+                        arguments=[chunk, operand])
+                if low:
+                    chunk = BinaryExpression(lhs=chunk, op="*", rhs=IntegerLiteral(1 << low))
+                result = chunk if result is None else BinaryExpression(lhs=result, op="+", rhs=chunk)
+            return result
         if bitwise_arity == value_n:
             width = value.getSort().getBitVectorSize()
             intrinsic = _INT_ENC_BITWISE_BOOGIE_BY_KIND_WIDTH.get(
@@ -1103,14 +1133,17 @@ def set_integer_encoding(enabled: bool):
 # import cvc5, and therefore not this module) can share the ONE detector.
 # Re-exported here for the existing CPython consumers
 # (tools/common.py, tools/drivers/driver.py, src/state/state_cache.py).
-def convert_type_to_cvc5(solver, type_, mono_mem = True) -> Sort:
+def convert_type_to_cvc5(solver, type_, mono_mem = True, *, integer_encoding=None) -> Sort:
+    # Read-only artifact consumers bind the package's encoding explicitly,
+    # without changing another campaign's process-global compatibility setting.
+    integer_encoding = _INTEGER_ENCODING if integer_encoding is None else integer_encoding
     if isinstance(type_, BooleanType):
         return solver.getBooleanSort()
     elif isinstance(type_, IntegerType):
         return solver.getIntegerSort()
     elif isinstance(type_, CustomType):
         # In SMACK integer encoding, iN and ref types are just int (no BV semantics)
-        if _INTEGER_ENCODING and type_.name in ("i1", "i8", "i16", "i32", "i64", "i128", "ref"):
+        if integer_encoding and type_.name in ("i1", "i8", "i16", "i32", "i64", "i128", "ref"):
             return solver.getIntegerSort()
         if type_.name == "i1":
             return solver.mkBitVectorSort(1)
@@ -1134,11 +1167,11 @@ def convert_type_to_cvc5(solver, type_, mono_mem = True) -> Sort:
         elif type_.name == "$mop":
             return solver.mkUninterpretedSort("mop")
     elif isinstance(type_, MapType):
-        domain = [convert_type_to_cvc5(solver, t) for t in type_.domain]
+        domain = [convert_type_to_cvc5(solver, t, integer_encoding=integer_encoding) for t in type_.domain]
         if mono_mem:
-            elementSort = solver.getIntegerSort() if _INTEGER_ENCODING else solver.mkBitVectorSort(64)
+            elementSort = solver.getIntegerSort() if integer_encoding else solver.mkBitVectorSort(64)
         else:
-            elementSort = convert_type_to_cvc5(solver, type_.range)
+            elementSort = convert_type_to_cvc5(solver, type_.range, integer_encoding=integer_encoding)
             
 
         if len(domain) == 1:
