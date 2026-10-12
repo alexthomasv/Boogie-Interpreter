@@ -562,10 +562,17 @@ fn execute(
         let contents: &Bound<'_, PyDict> = val.downcast()?;
         if let Some(vid) = program.lookup_var(&name) {
             if let Some(map_idx) = vm.var_to_map.get(&vid).copied() {
+                let element_mask = vm.memory_maps[map_idx].element_mask();
                 for (addr, value) in contents.iter() {
                     let a: i64 = addr.extract()?;
                     let v: i64 = value.extract()?;
                     vm.memory_maps[map_idx].set(a, v);
+                    let shape = if v & element_mask != v {
+                        vm::EntryShape::Masked
+                    } else {
+                        vm::EntryShape::Plain
+                    };
+                    vm.note_entry_cells(map_idx, a, 1, shape);
                 }
             }
         }

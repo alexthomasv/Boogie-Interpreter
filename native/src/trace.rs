@@ -1,9 +1,19 @@
 use crate::opcodes::{BlockId, VarId};
 use crate::raw_log::{
-    split_mem_address, RawLogWriter, NO_VAR_ID, OP_INITIAL_SCALAR, OP_ITER_CONTEXT, OP_MEM_CLEAR,
-    OP_MEM_COPY, OP_MEM_DECLARE, OP_MEM_INITIAL, OP_MEM_WRITE, OP_PRE_PC, OP_UNKNOWN_WRITE,
+    split_mem_address, RawLogWriter, NO_VAR_ID, OP_INITIAL_SCALAR, OP_ITER_CONTEXT,
+    OP_MEM_CELL_COPY, OP_MEM_CLEAR, OP_MEM_COPY, OP_MEM_COPY_SOURCE, OP_MEM_DECLARE,
+    OP_MEM_INITIAL, OP_MEM_UNDETERMINED, OP_MEM_WRITE, OP_PRE_PC, OP_UNKNOWN_WRITE,
 };
 pub use crate::raw_log::{OP_READ, OP_WRITE, UNKNOWN_REASON_BIG_INT};
+
+/// The kind of one memory-cell trace event (raw_log.rs `N`/`M`/`X`/`Y`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemCellKind {
+    Entry,
+    Write,
+    Undetermined,
+    Copy,
+}
 
 /// Streaming-only trace sink.
 ///
@@ -267,11 +277,14 @@ impl TraceAccumulator {
         }
     }
 
-    /// `N` (entry state, `initial == true`) or `M`: one cell's value.
+    /// One cell event: `N` (entry program value), `M` (program value after
+    /// the statement), `X` (changed cell whose program value the trace does
+    /// not determine; `value` is the interpreter's cell) or `Y` (`value` is
+    /// the source cell's address).
     #[inline]
     pub fn record_mem_cell(
         &mut self,
-        initial: bool,
+        kind: MemCellKind,
         map_var: VarId,
         pc: u32,
         address: i64,
@@ -282,13 +295,26 @@ impl TraceAccumulator {
             None => return,
         };
         let (low, high) = split_mem_address(address);
-        let kind = if initial {
-            OP_MEM_INITIAL
-        } else {
-            OP_MEM_WRITE
+        let kind = match kind {
+            MemCellKind::Entry => OP_MEM_INITIAL,
+            MemCellKind::Write => OP_MEM_WRITE,
+            MemCellKind::Undetermined => OP_MEM_UNDETERMINED,
+            MemCellKind::Copy => OP_MEM_CELL_COPY,
         };
         if let Err(e) = w.record(kind, map_var, pc, low, value, high) {
             panic!("raw memory-cell trace write failed: {}", e);
+        }
+    }
+
+    /// `G`: the `Y` records of `map_var` that follow copy cells of
+    /// `source_var`'s map as it was immediately before this record.
+    pub fn record_mem_copy_source(&mut self, map_var: VarId, source_var: VarId, pc: u32) {
+        let w = match self.raw_log.as_mut() {
+            Some(w) => w,
+            None => return,
+        };
+        if let Err(e) = w.record(OP_MEM_COPY_SOURCE, map_var, pc, source_var, 0, 0) {
+            panic!("raw memory-copy-source trace write failed: {}", e);
         }
     }
 

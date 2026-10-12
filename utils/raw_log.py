@@ -43,17 +43,25 @@ deliberately no sequence field: each execution owns one append-only writer and
 all zstd frame boundaries are record-aligned.
 
 Memory-state records (additive within v3; readers skip kinds they do not
-define).  ``var_id`` is the memory-map variable:
+define).  ``var_id`` is the memory-map variable.  A cell record states the
+*program value* of the Boogie array at one index (``native/src/raw_log.rs``
+defines it: in the integer encoding a store wider than the array element
+writes its value at its base index only, while the interpreter splits it
+into element cells):
 
 * D: the map exists from here on; ``value = index_bits | element_bits << 8``.
   Emitted once per map before its other memory records (entry snapshot, or
   when a map-to-map assignment creates the variable's map).
-* N: one initialized cell of the entry memory state (pc 0).
-* M: the post-statement value of one cell the statement at ``pc`` may have
-  changed (store, wide store, memset/memcpy/memmove, external read).
-* N/M carry the cell address (reduced by the map's index mask) split as
-  ``block_id`` = low 32 bits, ``iter_id`` = high 32 bits; ``value`` is the
-  cell value (reduced by the element mask).
+* N: one initialized cell of the entry memory state (pc 0); ``value`` is its
+  program value.
+* M: after the statement at ``pc`` the cell's program value is ``value``.
+* X: the statement (or, at pc 0, the entry state) changed the cell but its
+  program value is not determined; ``value`` is the interpreter's cell.
+* G: the following Y records of this map copy from map ``block_id`` (a
+  variable id) as it was immediately before this record.
+* Y: the cell now holds a copy of the source cell at address ``value``.
+* N/M/X/Y carry the cell address (reduced by the map's index mask) split as
+  ``block_id`` = low 32 bits, ``iter_id`` = high 32 bits.
 * C: every cell of the map now reads 0.
 * K: the map now holds a copy of map ``value`` (a variable id).
 
@@ -86,6 +94,9 @@ OP_MEM_INITIAL = ord("N")
 OP_MEM_WRITE = ord("M")
 OP_MEM_CLEAR = ord("C")
 OP_MEM_COPY = ord("K")
+OP_MEM_UNDETERMINED = ord("X")
+OP_MEM_COPY_SOURCE = ord("G")
+OP_MEM_CELL_COPY = ord("Y")
 NO_VAR_ID = 0xFFFFFFFF
 UNKNOWN_REASON_BIG_INT = 1
 

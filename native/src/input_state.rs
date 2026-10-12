@@ -1,5 +1,5 @@
 use crate::opcodes::{CompiledProgram, Expr, Stmt};
-use crate::vm::{Value, VM};
+use crate::vm::{EntryShape, Value, VM};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
 use rustc_hash::FxHashMap;
@@ -1384,9 +1384,37 @@ fn write_buffer(
     let data = bytes_from_contents(&contents, size)?;
     let base = offset_value(vm, program, &meta.base_ptr, meta.offset_delta)?;
     let map_idx = map_index(program, vm, &meta.mem_map)?;
+    let element_mask = vm.memory_maps[map_idx].element_mask();
+    let mut masked = Vec::new();
     for i in 0..size {
         let val = data.get(i).copied().unwrap_or(0) as i64;
         vm.memory_maps[map_idx].set(base + i as i64, val);
+        if val & element_mask != val {
+            masked.push(i as i64);
+        }
+    }
+    // Memory-state trace: one byte per cell.  In a byte map, `elem_size`-byte
+    // elements are multi-cell input elements; the cells of a trailing
+    // incomplete element belong to no complete element.
+    let size = size as i64;
+    let elem_size = meta.elem_size.max(1);
+    if vm.memory_maps[map_idx].element_bit_width == 8 && elem_size > 1 {
+        let whole = size / elem_size;
+        for k in 0..whole {
+            vm.note_entry_cells(
+                map_idx,
+                base + k * elem_size,
+                elem_size,
+                EntryShape::Element,
+            );
+        }
+        let tail = whole * elem_size;
+        vm.note_entry_cells(map_idx, base + tail, size - tail, EntryShape::Pieces);
+    } else {
+        vm.note_entry_cells(map_idx, base, size, EntryShape::Plain);
+    }
+    for i in masked {
+        vm.note_entry_cells(map_idx, base + i, 1, EntryShape::Masked);
     }
     Ok(())
 }
@@ -1413,13 +1441,28 @@ fn write_field(
     let base = offset_value(vm, program, &meta.base_ptr, meta.offset_delta)?;
     // MemoryMap addresses name element slots. load_wide/store_wide advance
     // one slot per element, irrespective of that element's bit width.
+    let element_mask = vm.memory_maps[map_idx].element_mask();
+    let mut cells = 0i64;
+    let mut masked = false;
     for (i, chunk) in contents.chunks(elt_bytes).enumerate() {
         let mut value = 0i64;
         for (shift, byte) in chunk.iter().enumerate() {
             value |= (*byte as i64) << (8 * shift);
         }
         vm.memory_maps[map_idx].set(base + i as i64, value);
+        masked |= value & element_mask != value;
+        cells += 1;
     }
+    // Memory-state trace: a field wider than one cell is one multi-cell
+    // input element.
+    let shape = if masked {
+        EntryShape::Masked
+    } else if cells > 1 {
+        EntryShape::Element
+    } else {
+        EntryShape::Plain
+    };
+    vm.note_entry_cells(map_idx, base, cells, shape);
     Ok(())
 }
 

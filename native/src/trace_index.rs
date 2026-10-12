@@ -6,9 +6,9 @@
 //! SQLite read/modify/write loop that dominated large traces.
 
 use crate::raw_log::{
-    join_mem_address, MAGIC, OP_INITIAL_SCALAR, OP_ITER_CONTEXT, OP_MEM_CLEAR, OP_MEM_COPY,
-    OP_MEM_DECLARE, OP_MEM_INITIAL, OP_MEM_WRITE, OP_PRE_PC, OP_READ, OP_UNKNOWN_WRITE, OP_WRITE,
-    RECORD_SIZE, VERSION,
+    join_mem_address, MAGIC, OP_INITIAL_SCALAR, OP_ITER_CONTEXT, OP_MEM_CELL_COPY, OP_MEM_CLEAR,
+    OP_MEM_COPY, OP_MEM_COPY_SOURCE, OP_MEM_DECLARE, OP_MEM_INITIAL, OP_MEM_UNDETERMINED,
+    OP_MEM_WRITE, OP_PRE_PC, OP_READ, OP_UNKNOWN_WRITE, OP_WRITE, RECORD_SIZE, VERSION,
 };
 use crossbeam_channel::{bounded, Receiver, Sender};
 use memmap2::Mmap;
@@ -34,12 +34,15 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 // "5": both lanes of the composed program are indexed ("4" dropped every
 // `.shadow` record).
 // "6": adds the memory-state tables (`trace_memory_maps`,
-// `trace_memory_timelines`, `trace_memory_copies`) built from the raw log's
-// D/N/M/C/K records.  Must match `TRACE_INDEX_VERSION` in
+// `trace_memory_timelines`, `trace_memory_copies`,
+// `trace_memory_cell_copy_sources`) built from the raw log's memory-state
+// records (raw_log.rs).  Must match `TRACE_INDEX_VERSION` in
 // `src/state/trace_evidence.py`.
 const TRACE_INDEX_VERSION: &str = "6";
 const ORDERED_TRACE_VERSION: &str = "1";
-const MEMORY_TRACE_VERSION: &str = "1";
+// "2": cell events carry the program value (N/M), the undetermined-cell kind
+// X and cell copies (G/Y); "1" carried interpreter cells and is not read.
+const MEMORY_TRACE_VERSION: &str = "2";
 
 const NUM_DECODERS: usize = 8;
 const NUM_PARSERS: usize = 4;
@@ -165,9 +168,10 @@ struct OrderedBatch {
     memory_timelines: Vec<OrderedMemoryChunk>,
     memory_maps: Vec<MemoryDeclaration>,
     memory_copies: Vec<MemoryCopy>,
+    memory_copy_sources: Vec<MemoryCopy>,
 }
 
-/// N/M/C records of one map in one decoded chunk:
+/// N/M/X/Y/C records of one map in one decoded chunk:
 /// `le u64 seq, u8 kind, u32 pc, i64 address, i64 value` per event.
 struct OrderedMemoryChunk {
     var_id: u32,
@@ -185,7 +189,8 @@ struct MemoryDeclaration {
     element_bits: i64,
 }
 
-/// One `K` record.
+/// One `K` record (whole-map copy) or `G` record (source of the cell copies
+/// that follow).
 struct MemoryCopy {
     dst_var_id: u32,
     src_var_id: u32,
@@ -838,6 +843,7 @@ fn parser_loop(
         let mut ordered_memory: FxHashMap<u32, OrderedMemoryChunk> = FxHashMap::default();
         let mut memory_maps: Vec<MemoryDeclaration> = Vec::new();
         let mut memory_copies: Vec<MemoryCopy> = Vec::new();
+        let mut memory_copy_sources: Vec<MemoryCopy> = Vec::new();
         let mut off = 0usize;
         while off + RECORD_SIZE <= chunk.bytes.len() {
             let record_ordinal = chunk
@@ -921,7 +927,14 @@ fn parser_loop(
             // build error).
             if matches!(
                 kind,
-                OP_MEM_DECLARE | OP_MEM_INITIAL | OP_MEM_WRITE | OP_MEM_CLEAR | OP_MEM_COPY
+                OP_MEM_DECLARE
+                    | OP_MEM_INITIAL
+                    | OP_MEM_WRITE
+                    | OP_MEM_UNDETERMINED
+                    | OP_MEM_CELL_COPY
+                    | OP_MEM_CLEAR
+                    | OP_MEM_COPY
+                    | OP_MEM_COPY_SOURCE
             ) {
                 assert!(
                     (var_id as usize) < n_vars,
@@ -942,6 +955,18 @@ fn parser_loop(
                         memory_copies.push(MemoryCopy {
                             dst_var_id: var_id,
                             src_var_id: value as u32,
+                            event_seq,
+                            pc,
+                        });
+                    }
+                    OP_MEM_COPY_SOURCE => {
+                        assert!(
+                            (block_id as usize) < n_vars,
+                            "memory-copy-source record names source id {block_id} outside the var table"
+                        );
+                        memory_copy_sources.push(MemoryCopy {
+                            dst_var_id: var_id,
+                            src_var_id: block_id,
                             event_seq,
                             pc,
                         });
@@ -1062,6 +1087,7 @@ fn parser_loop(
             || !ordered_memory.is_empty()
             || !memory_maps.is_empty()
             || !memory_copies.is_empty()
+            || !memory_copy_sources.is_empty()
         {
             let mut visits: Vec<_> = ordered_visits.into_values().collect();
             visits.sort_unstable_by_key(|chunk| chunk.pc);
@@ -1077,6 +1103,7 @@ fn parser_loop(
                 memory_timelines,
                 memory_maps,
                 memory_copies,
+                memory_copy_sources,
             }));
         }
 
@@ -1758,6 +1785,7 @@ struct SqliteTraceIndexWriter {
     memory_timeline_stmt: *mut sqlite3_stmt,
     memory_map_stmt: *mut sqlite3_stmt,
     memory_copy_stmt: *mut sqlite3_stmt,
+    memory_copy_source_stmt: *mut sqlite3_stmt,
     meta_stmt: *mut sqlite3_stmt,
 }
 
@@ -1786,6 +1814,7 @@ impl SqliteTraceIndexWriter {
             memory_timeline_stmt: ptr::null_mut(),
             memory_map_stmt: ptr::null_mut(),
             memory_copy_stmt: ptr::null_mut(),
+            memory_copy_source_stmt: ptr::null_mut(),
             meta_stmt: ptr::null_mut(),
         };
         writer.exec(
@@ -1851,6 +1880,14 @@ impl SqliteTraceIndexWriter {
                 pc INTEGER NOT NULL,
                 PRIMARY KEY (dst, execution_id, event_seq)
             ) WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS trace_memory_cell_copy_sources (
+                dst TEXT NOT NULL,
+                execution_id INTEGER NOT NULL,
+                event_seq INTEGER NOT NULL,
+                src TEXT NOT NULL,
+                pc INTEGER NOT NULL,
+                PRIMARY KEY (dst, execution_id, event_seq)
+            ) WITHOUT ROWID;
             CREATE TABLE IF NOT EXISTS trace_index_meta (
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
@@ -1888,6 +1925,10 @@ impl SqliteTraceIndexWriter {
         )?;
         writer.memory_copy_stmt = writer.prepare(
             "INSERT INTO trace_memory_copies\
+             (dst, execution_id, event_seq, src, pc) VALUES(?, ?, ?, ?, ?)",
+        )?;
+        writer.memory_copy_source_stmt = writer.prepare(
+            "INSERT INTO trace_memory_cell_copy_sources\
              (dst, execution_id, event_seq, src, pc) VALUES(?, ?, ?, ?, ?)",
         )?;
         writer.meta_stmt =
@@ -2091,6 +2132,23 @@ impl SqliteTraceIndexWriter {
                 reset_and_clear(self.db, self.memory_copy_stmt)?;
             }
         }
+        for copy in &batch.memory_copy_sources {
+            let dst = var_name(copy.dst_var_id)?;
+            let src = var_name(copy.src_var_id)?;
+            unsafe {
+                bind_text(self.memory_copy_source_stmt, 1, dst)?;
+                bind_i64(self.memory_copy_source_stmt, 2, batch.execution_id as i64)?;
+                bind_i64(
+                    self.memory_copy_source_stmt,
+                    3,
+                    ordered_seq_as_i64(copy.event_seq)?,
+                )?;
+                bind_text(self.memory_copy_source_stmt, 4, src)?;
+                bind_i64(self.memory_copy_source_stmt, 5, copy.pc as i64)?;
+                step_done(self.db, self.memory_copy_source_stmt)?;
+                reset_and_clear(self.db, self.memory_copy_source_stmt)?;
+            }
+        }
         Ok(())
     }
 
@@ -2174,6 +2232,7 @@ impl SqliteTraceIndexWriter {
             sqlite3_finalize(self.memory_timeline_stmt);
             sqlite3_finalize(self.memory_map_stmt);
             sqlite3_finalize(self.memory_copy_stmt);
+            sqlite3_finalize(self.memory_copy_source_stmt);
             sqlite3_finalize(self.meta_stmt);
             self.insert_stmt = ptr::null_mut();
             self.context_stmt = ptr::null_mut();
@@ -2182,6 +2241,7 @@ impl SqliteTraceIndexWriter {
             self.memory_timeline_stmt = ptr::null_mut();
             self.memory_map_stmt = ptr::null_mut();
             self.memory_copy_stmt = ptr::null_mut();
+            self.memory_copy_source_stmt = ptr::null_mut();
             self.meta_stmt = ptr::null_mut();
             if sqlite3_close(self.db) != SQLITE_OK {
                 return Err(sqlite_error(self.db, "sqlite3_close"));
@@ -2215,6 +2275,9 @@ impl Drop for SqliteTraceIndexWriter {
             }
             if !self.memory_copy_stmt.is_null() {
                 sqlite3_finalize(self.memory_copy_stmt);
+            }
+            if !self.memory_copy_source_stmt.is_null() {
+                sqlite3_finalize(self.memory_copy_source_stmt);
             }
             if !self.meta_stmt.is_null() {
                 sqlite3_finalize(self.meta_stmt);

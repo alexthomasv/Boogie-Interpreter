@@ -38,28 +38,51 @@
 //!
 //! Memory-state events (additive within SWRL v3; every reader skips kinds it
 //! does not define, so a log without them stays readable and carries no
-//! memory authority).  `var_id` is always the memory-map variable:
+//! memory authority).  `var_id` is always the memory-map variable.  A cell
+//! event says what the Boogie program's array holds at one index after the
+//! event: the *program value*.  In the bit-vector encoding an array element is
+//! one interpreter cell, so the program value is the cell.  In the integer
+//! encoding SMACK defines `$store.iN(M, p, v)` as `M[p := v]` for every width
+//! while the interpreter splits a store wider than the array's element into
+//! little-endian element cells; the program value of `M[p]` is then `v`, and
+//! the other cells the split wrote are not elements that store wrote.
 //!
 //! * `D` — the map exists from this point: `value = index_bits |
 //!   element_bits << 8`.  Emitted once per map, before any other memory event
 //!   of that map (in the entry snapshot, or when a map-to-map assignment
 //!   creates the variable's map).  A map's `D` is the authority that every
-//!   later mutation of that map in this execution is recorded.
-//! * `N` — one initialized cell of the entry memory state (pc 0).
-//! * `M` — the post-statement value of one cell that the statement at `pc`
-//!   may have changed (store, wide store, memset/memcpy/memmove, external
-//!   read).  Cells outside the recorded set are unchanged by that operation.
-//! * For `N` and `M` the cell address (already reduced by the map's index
-//!   mask: exactly the key the VM stores) is split over the two u32 fields,
-//!   `block_id` = low 32 bits and `iter_id` = high 32 bits; `value` is the
-//!   cell value (already reduced by the element mask).
+//!   later change of that map in this execution is recorded.
+//! * `N` — one initialized cell of the entry memory state (pc 0); `value` is
+//!   its program value (in the integer encoding, the base cell of an input
+//!   element wider than the array element holds that element's value).
+//! * `M` — after the statement at `pc`, the cell's program value is `value`
+//!   (a store whose access starts at this cell and whose stored value the
+//!   interpreter holds exactly at the access width, a memset cell, an
+//!   external-read byte).
+//! * `X` — the statement at `pc` (or, at pc 0, the entry state) changed the
+//!   interpreter's cell, but the trace does not determine its program value:
+//!   a non-base cell of a split store (integer encoding), a stored value the
+//!   interpreter cannot hold at the access width (masked or folded), or a
+//!   store evaluated outside a single-target assignment.  `value` is the
+//!   interpreter's cell after the statement.
+//! * `G` — the `Y` records of this map that follow, up to the next `G` of the
+//!   map, copy cells of map `block_id` (a variable id) as that map was
+//!   immediately before this record.
+//! * `Y` — the cell now holds a copy of the source cell whose address is
+//!   `value`, read from the map named by the latest `G` of this map
+//!   (memcpy, memmove, a preserve-merge's copied cells).
+//! * For `N`, `M`, `X` and `Y` the cell address (already reduced by the map's
+//!   index mask: exactly the key the VM stores) is split over the two u32
+//!   fields, `block_id` = low 32 bits and `iter_id` = high 32 bits.
 //! * `C` — every cell of the map now reads 0 (havoc/clear of a map).
 //! * `K` — the map was replaced by a copy of map `value` (a variable id):
 //!   every cell now holds what that source map held immediately before this
 //!   record.
 //!
-//! An uninitialized cell reads 0 in the VM, so a cell with no `N`/`M` since
-//! the map's `D` (and no later `C`/`K`) reads 0.
+//! An uninitialized cell reads 0 in the VM, so a cell with no `N`/`M`/`X`/`Y`
+//! since the map's `D` (and no later `C`/`K`) reads 0.  The interpreter's cell
+//! is the program value masked to the element width (the low element of a
+//! wider value) for `N`/`M`, `value` for `X`, the source's cell for `Y`.
 //!
 //! All fields are little-endian. The byte stream is wrapped in one or
 //! more zstd frames concatenated into a single file. Each frame is
@@ -90,9 +113,12 @@ pub const OP_MEM_INITIAL: u8 = b'N';
 pub const OP_MEM_WRITE: u8 = b'M';
 pub const OP_MEM_CLEAR: u8 = b'C';
 pub const OP_MEM_COPY: u8 = b'K';
+pub const OP_MEM_UNDETERMINED: u8 = b'X';
+pub const OP_MEM_COPY_SOURCE: u8 = b'G';
+pub const OP_MEM_CELL_COPY: u8 = b'Y';
 
 /// Split a cell address over the `block_id` (low) / `iter_id` (high) fields
-/// of an `N` or `M` record.
+/// of an `N`, `M`, `X` or `Y` record.
 #[inline]
 pub fn split_mem_address(address: i64) -> (u32, u32) {
     let bits = address as u64;
