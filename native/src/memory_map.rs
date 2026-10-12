@@ -105,6 +105,13 @@ impl MemoryMap {
         }
     }
 
+    /// The cell key `addr` names: the address reduced by the index mask,
+    /// exactly as `get`/`set` reduce it.
+    #[inline]
+    pub fn cell_address(&self, addr: i64) -> i64 {
+        addr & self.index_mask
+    }
+
     #[inline]
     pub fn get(&self, addr: i64) -> i64 {
         let addr = addr & self.index_mask;

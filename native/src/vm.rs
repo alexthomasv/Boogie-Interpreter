@@ -80,6 +80,9 @@ pub struct VM {
     pub memory_maps: Vec<MemoryMap>,
     /// Which VarId is a memory map? VarId → Some(map_index)
     pub var_to_map: FxHashMap<VarId, usize>,
+    /// Inverse of `var_to_map`: the variable that owns each memory map
+    /// (parallel to `memory_maps`; the memory-state trace names maps by it).
+    pub map_owner: Vec<VarId>,
     /// Current PC
     pub pc: u32,
     /// Current block ID (names are materialized only on error paths and at
@@ -194,6 +197,7 @@ impl VM {
             var_names: Arc::clone(&program.var_names),
             memory_maps: Vec::new(),
             var_to_map,
+            map_owner: Vec::new(),
             pc: 0,
             curr_block_id: 0,
             explored_blocks: vec![false; program.blocks.len()],
@@ -283,10 +287,101 @@ impl VM {
     /// Initialize a memory map variable.
     pub fn init_memory_map(&mut self, var_id: VarId, name: String, index_bw: u8, element_bw: u8) {
         let map = MemoryMap::new(name, index_bw, element_bw);
+        self.push_memory_map(var_id, map);
+    }
+
+    /// The one place a variable acquires a memory map: records the owner
+    /// relation (`var_to_map`, `map_owner`, `vars`).  A map created after the
+    /// entry snapshot is declared (`D`) in the memory-state trace here; maps
+    /// existing at the snapshot are declared by `seed_initial_trace`.
+    pub fn push_memory_map(&mut self, var_id: VarId, map: MemoryMap) -> usize {
         let idx = self.memory_maps.len();
+        let (index_bw, element_bw) = (map.index_bit_width, map.element_bit_width);
         self.memory_maps.push(map);
+        self.map_owner.push(var_id);
         self.var_to_map.insert(var_id, idx);
         self.vars[var_id as usize] = Value::Map(idx);
+        if self.initial_trace_seeded && self.mem_tracing() {
+            self.trace.record_mem_declare(
+                var_id,
+                self.pc,
+                self.curr_block_id,
+                index_bw,
+                element_bw,
+            );
+        }
+        idx
+    }
+
+    /// Whether memory-state records are written for this execution.
+    #[inline]
+    fn mem_tracing(&self) -> bool {
+        !self.no_trace && self.trace.records_memory()
+    }
+
+    /// `M` records: the post-operation value of every cell in
+    /// `[start, start + len)` of map `map_idx` (addresses reduced exactly as
+    /// the map reduces them).
+    fn trace_mem_range(&mut self, map_idx: usize, start: i64, len: i64) {
+        if len <= 0 || !self.mem_tracing() {
+            return;
+        }
+        let owner = self.map_owner[map_idx];
+        for i in 0..len {
+            let map = &self.memory_maps[map_idx];
+            let address = map.cell_address(start.wrapping_add(i));
+            let value = map.get(address);
+            self.trace
+                .record_mem_cell(false, owner, self.pc, address, value);
+        }
+    }
+
+    /// `M` records for an explicit (already reduced) cell set of `map_idx`.
+    fn trace_mem_cells(&mut self, map_idx: usize, addresses: &[i64]) {
+        if addresses.is_empty() || !self.mem_tracing() {
+            return;
+        }
+        let owner = self.map_owner[map_idx];
+        for &address in addresses {
+            let value = self.memory_maps[map_idx].get(address);
+            self.trace
+                .record_mem_cell(false, owner, self.pc, address, value);
+        }
+    }
+
+    /// The initialized cells of `map_idx` selected by `keep`, sorted (the
+    /// cell set a preserve-merge from that map may change).
+    fn initialized_cells_where(&self, map_idx: usize, keep: impl Fn(i64) -> bool) -> Vec<i64> {
+        if !self.mem_tracing() {
+            return Vec::new();
+        }
+        let mut cells: Vec<i64> = self.memory_maps[map_idx]
+            .iter_init()
+            .map(|(address, _)| address)
+            .filter(|address| keep(*address))
+            .collect();
+        cells.sort_unstable();
+        cells
+    }
+
+    /// `C` record: every cell of `map_idx` now reads 0.
+    fn trace_mem_clear(&mut self, map_idx: usize) {
+        if !self.mem_tracing() {
+            return;
+        }
+        let owner = self.map_owner[map_idx];
+        self.trace
+            .record_mem_clear(owner, self.pc, self.curr_block_id);
+    }
+
+    /// `K` record: variable `var_id`'s map now holds a copy of map `source_idx`.
+    fn trace_mem_copy(&mut self, var_id: VarId, source_idx: usize) {
+        if !self.mem_tracing() {
+            return;
+        }
+        let source = self.map_owner[source_idx];
+        self.trace
+            .record_mem_copy(var_id, source, self.pc, self.curr_block_id);
     }
 
     /// Emit the complete concrete scalar entry state exactly once, after all
@@ -311,6 +406,22 @@ impl VM {
                     UNKNOWN_REASON_BIG_INT,
                 ),
                 Value::Map(_) => {}
+            }
+        }
+        // Entry memory state: every map is declared, then its initialized
+        // cells are recorded in address order.
+        if self.trace.records_memory() {
+            for map_idx in 0..self.memory_maps.len() {
+                let owner = self.map_owner[map_idx];
+                let map = &self.memory_maps[map_idx];
+                let (index_bw, element_bw) = (map.index_bit_width, map.element_bit_width);
+                let mut cells: Vec<(i64, i64)> = map.iter_init().collect();
+                cells.sort_unstable();
+                self.trace
+                    .record_mem_declare(owner, 0, entry_block_id, index_bw, element_bw);
+                for (address, value) in cells {
+                    self.trace.record_mem_cell(true, owner, 0, address, value);
+                }
             }
         }
     }
@@ -431,6 +542,7 @@ impl VM {
         let vid = var_id as usize;
         if let Some(&map_idx) = self.var_to_map.get(&var_id) {
             self.memory_maps[map_idx].clear();
+            self.trace_mem_clear(map_idx);
         } else {
             // Do not route this through set_scalar: clearing $CurrAddr's
             // materialized slot must not reset the separate allocation cursor.
@@ -466,6 +578,10 @@ impl VM {
                 (dst, src)
             };
             self.memory_maps[map_idx].move_range(src_base, dst_base, len);
+            // `move_range` is a no-op when either range end overflows.
+            if src_base.checked_add(len).is_some() && dst_base.checked_add(len).is_some() {
+                self.trace_mem_range(map_idx, dst_base, len);
+            }
         }
     }
 
@@ -716,6 +832,7 @@ impl VM {
                         )
                     });
                     self.memory_maps[map_idx].clear();
+                    self.trace_mem_clear(map_idx);
                 }
             }
             Stmt::LoopHeaderSnap { live_vars } => {
@@ -848,6 +965,8 @@ impl VM {
                         self.memory_maps[m0_idx].set(buf_ptr + i as i64, data[i] as i64);
                         self.memory_maps[m0s_idx].set(buf_ptr_shadow + i as i64, data[i] as i64);
                     }
+                    self.trace_mem_range(m0_idx, buf_ptr, data.len() as i64);
+                    self.trace_mem_range(m0s_idx, buf_ptr_shadow, data.len() as i64);
                 }
             }
             Stmt::CallMemmove { args } => {
@@ -914,14 +1033,17 @@ impl VM {
                 let val_val = self.get_scalar_mem(*val);
                 let map_idx = self.get_map_idx(*m_ret);
                 self.memory_maps[map_idx].fill_range(dst_val, len_val, val_val);
+                self.trace_mem_range(map_idx, dst_val, len_val);
             }
             Stmt::QuantMemsetPreserveLt { m_ret, m_src, dst } => {
                 let dst_val = self.get_scalar_mem(*dst);
                 let src_idx = self.get_map_idx(*m_src);
                 let dst_idx = self.get_map_idx(*m_ret);
                 if src_idx != dst_idx {
+                    let changed = self.initialized_cells_where(src_idx, |a| a < dst_val);
                     let (dst_map, src_map) = two_maps(&mut self.memory_maps, dst_idx, src_idx);
                     dst_map.merge_below(src_map, dst_val);
+                    self.trace_mem_cells(dst_idx, &changed);
                 }
             }
             Stmt::QuantMemsetPreserveGe {
@@ -936,8 +1058,10 @@ impl VM {
                 let src_idx = self.get_map_idx(*m_src);
                 let dst_idx = self.get_map_idx(*m_ret);
                 if src_idx != dst_idx {
+                    let changed = self.initialized_cells_where(src_idx, |a| a >= boundary);
                     let (dst_map, src_map) = two_maps(&mut self.memory_maps, dst_idx, src_idx);
                     dst_map.merge_from(src_map, boundary);
+                    self.trace_mem_cells(dst_idx, &changed);
                 }
             }
             Stmt::QuantMemcpyWrite {
@@ -958,14 +1082,17 @@ impl VM {
                     let (dst_map, src_map) = two_maps(&mut self.memory_maps, dst_idx, src_idx);
                     dst_map.copy_range_values(src_map, src_val, dst_val, len_val);
                 }
+                self.trace_mem_range(dst_idx, dst_val, len_val);
             }
             Stmt::QuantMemcpyPreserveLt { m_ret, m_src, dst } => {
                 let dst_val = self.get_scalar_mem(*dst);
                 let src_idx = self.get_map_idx(*m_src);
                 let dst_idx = self.get_map_idx(*m_ret);
                 if src_idx != dst_idx {
+                    let changed = self.initialized_cells_where(src_idx, |a| a < dst_val);
                     let (dst_map, src_map) = two_maps(&mut self.memory_maps, dst_idx, src_idx);
                     dst_map.merge_below(src_map, dst_val);
+                    self.trace_mem_cells(dst_idx, &changed);
                 }
             }
             Stmt::QuantMemcpyPreserveGe {
@@ -980,8 +1107,10 @@ impl VM {
                 let src_idx = self.get_map_idx(*m_src);
                 let dst_idx = self.get_map_idx(*m_ret);
                 if src_idx != dst_idx {
+                    let changed = self.initialized_cells_where(src_idx, |a| a >= boundary);
                     let (dst_map, src_map) = two_maps(&mut self.memory_maps, dst_idx, src_idx);
                     dst_map.merge_from(src_map, boundary);
+                    self.trace_mem_cells(dst_idx, &changed);
                 }
             }
             Stmt::If {
@@ -1033,6 +1162,7 @@ impl VM {
                         let src = &self.memory_maps[map_idx];
                         let copied = src.copy_with_name(new_name);
                         self.memory_maps[existing_idx] = copied;
+                        self.trace_mem_copy(var_id, map_idx);
                     }
                     // If same index, the map was modified in-place
                 } else {
@@ -1040,10 +1170,8 @@ impl VM {
                     let new_name = self.var_names[vid].to_string();
                     let src = &self.memory_maps[map_idx];
                     let copied = src.copy_with_name(new_name);
-                    let new_idx = self.memory_maps.len();
-                    self.memory_maps.push(copied);
-                    self.var_to_map.insert(var_id, new_idx);
-                    self.vars[vid] = Value::Map(new_idx);
+                    self.push_memory_map(var_id, copied);
+                    self.trace_mem_copy(var_id, map_idx);
                 }
             }
         }
@@ -1427,9 +1555,11 @@ impl VM {
                         val
                     };
                     self.memory_maps[map_idx].set(idx_val, v);
+                    self.trace_mem_range(map_idx, idx_val, 1);
                 } else {
                     let count = (bw / ew) as u32;
                     self.memory_maps[map_idx].store_wide(idx_val, count, ew as u32, val);
+                    self.trace_mem_range(map_idx, idx_val, count as i64);
                 }
                 EvalResult::MapRef(map_idx)
             }
@@ -2033,5 +2163,266 @@ mod tests {
             .find(|record| record.kind == OP_WRITE && record.pc == 13 && record.var_id == 0)
             .expect("havoc clear must restore an exact scalar write");
         assert_eq!(clear.value, 0);
+    }
+
+    /// Replays the memory-state records (raw_log.rs D/N/M/C/K) into
+    /// per-variable cell maps, exactly as the trace index consumer resolves
+    /// them: a cell's value is its latest N/M, unless a later C (reads 0) or
+    /// K (reads the source's value at that point) supersedes it.
+    fn replay_memory_records(records: &[RawRecord]) -> FxHashMap<u32, FxHashMap<i64, i64>> {
+        use crate::raw_log::{
+            join_mem_address, OP_MEM_CLEAR, OP_MEM_COPY, OP_MEM_DECLARE, OP_MEM_INITIAL,
+            OP_MEM_WRITE,
+        };
+        let mut maps: FxHashMap<u32, FxHashMap<i64, i64>> = FxHashMap::default();
+        for record in records {
+            match record.kind {
+                OP_MEM_DECLARE => {
+                    assert!(maps.insert(record.var_id, FxHashMap::default()).is_none());
+                }
+                OP_MEM_INITIAL | OP_MEM_WRITE => {
+                    let address = join_mem_address(record.block_id, record.iter_id);
+                    maps.get_mut(&record.var_id)
+                        .expect("cell record after D")
+                        .insert(address, record.value);
+                }
+                OP_MEM_CLEAR => {
+                    maps.get_mut(&record.var_id).expect("C after D").clear();
+                }
+                OP_MEM_COPY => {
+                    let source = maps
+                        .get(&(record.value as u32))
+                        .expect("K source declared")
+                        .clone();
+                    *maps.get_mut(&record.var_id).expect("K after D") = source;
+                }
+                _ => {}
+            }
+        }
+        maps
+    }
+
+    fn memory_program() -> CompiledProgram {
+        // vars: 0 $M (map i8), 1 $N (map i8), 2 $d, 3 $l, 4 $v, 5 $R (map i8,
+        // created by assignment), 6 $W (map i64 elements via wide store).
+        let store = |map: VarId, index: i64, value: i64, bit_width: u8| Expr::Store {
+            bit_width,
+            map: Box::new(Expr::Var(map)),
+            index: Box::new(Expr::Const(index)),
+            value: Box::new(Expr::Const(value)),
+        };
+        let mut program = CompiledProgram {
+            blocks: vec![Block {
+                name: "entry".to_string(),
+                id: 0,
+                body: vec![
+                    // 10: single-cell store
+                    Stmt::Assign1 {
+                        lhs: 0,
+                        rhs: store(0, 5, 9, 8),
+                    },
+                    // 11: map-to-map copy of an existing map
+                    Stmt::Assign1 {
+                        lhs: 1,
+                        rhs: Expr::Var(0),
+                    },
+                    // 12: store masked by the element width (300 & 0xff)
+                    Stmt::Assign1 {
+                        lhs: 0,
+                        rhs: store(0, 5, 300, 8),
+                    },
+                    // 13: wide store: 4 byte cells from one 32-bit value
+                    Stmt::Assign1 {
+                        lhs: 0,
+                        rhs: store(0, 20, 0x0403_0201, 32),
+                    },
+                    // 14: memset of [d, d + l) to v in $N
+                    Stmt::Assign1 {
+                        lhs: 2,
+                        rhs: Expr::Const(3),
+                    },
+                    Stmt::Assign1 {
+                        lhs: 3,
+                        rhs: Expr::Const(4),
+                    },
+                    Stmt::Assign1 {
+                        lhs: 4,
+                        rhs: Expr::Const(77),
+                    },
+                    Stmt::QuantMemsetWrite {
+                        m_ret: 1,
+                        dst: 2,
+                        len: 3,
+                        val: 4,
+                    },
+                    // 18: preserve-merge of $M's cells below d into $N
+                    Stmt::QuantMemsetPreserveLt {
+                        m_ret: 1,
+                        m_src: 0,
+                        dst: 2,
+                    },
+                    // 19: new map variable created by assignment
+                    Stmt::Assign1 {
+                        lhs: 5,
+                        rhs: Expr::Var(1),
+                    },
+                    // 20: havoc of a map clears it
+                    Stmt::Havoc { vars: vec![0] },
+                    // 21: store after the clear
+                    Stmt::Assign1 {
+                        lhs: 0,
+                        rhs: store(0, 6, 1, 8),
+                    },
+                ],
+                terminator: Stmt::Return,
+                start_pc: 10,
+                assume_cond: None,
+            }],
+            label_to_block: FxHashMap::default(),
+            var_names: Arc::new(NameTable::from(vec![
+                "$M".to_string(),
+                "$N".to_string(),
+                "$d".to_string(),
+                "$l".to_string(),
+                "$v".to_string(),
+                "$R".to_string(),
+            ])),
+            name_index: NameIndex::default(),
+            entry_block: 0,
+            entry_preconditions: vec![],
+            mem_maps: vec![],
+            num_vars: 6,
+            curr_addr_id: None,
+            curr_addr_shadow_id: None,
+            m0_id: None,
+            m0_shadow_id: None,
+            loop_header_live_vars: FxHashMap::default(),
+            is_loop_header: vec![false],
+            block_innermost_header: vec![None],
+            loop_parent_header: vec![None],
+            static_scalars: vec![],
+            mode: SemanticsMode::Int,
+        };
+        program.rebuild_runtime_name_index();
+        program
+    }
+
+    #[test]
+    fn memory_state_records_reconstruct_every_map_exactly() {
+        use crate::raw_log::{
+            join_mem_address, OP_MEM_CLEAR, OP_MEM_COPY, OP_MEM_DECLARE, OP_MEM_INITIAL,
+            OP_MEM_WRITE,
+        };
+        let program = memory_program();
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "swoosh_vm_memory_trace_{}_{}.raw.zst",
+            std::process::id(),
+            unique,
+        ));
+        let mut writer = RawLogWriter::create(&path).unwrap();
+        writer
+            .write_header(&program.var_names, &["entry".to_string()])
+            .unwrap();
+        let mut vm = VM::new(&program);
+        vm.init_memory_map(0, "$M".to_string(), 64, 8);
+        vm.init_memory_map(1, "$N".to_string(), 64, 8);
+        // entry memory contents
+        vm.memory_maps[0].set(1, 7);
+        vm.memory_maps[0].set(-3, 2);
+        vm.trace.raw_log = Some(writer);
+        let status = vm.execute_with_limit(&program, 100);
+        assert!(matches!(status, ExecutionStatus::Completed));
+        vm.trace.raw_log.take().unwrap().finish().unwrap();
+        let (_version, records) = read_raw_records(&path);
+        let _ = std::fs::remove_file(&path);
+
+        // Entry state: both maps declared (index 64, element 8), then $M's
+        // initialized cells in address order, all before the first P.
+        let first_pre = records.iter().position(|r| r.kind == OP_PRE_PC).unwrap();
+        let entry: Vec<(u8, u32, i64, i64)> = records[..first_pre]
+            .iter()
+            .filter(|r| r.kind == OP_MEM_DECLARE || r.kind == OP_MEM_INITIAL)
+            .map(|r| {
+                let address = if r.kind == OP_MEM_INITIAL {
+                    join_mem_address(r.block_id, r.iter_id)
+                } else {
+                    0
+                };
+                (r.kind, r.var_id, address, r.value)
+            })
+            .collect();
+        assert_eq!(
+            entry,
+            vec![
+                (OP_MEM_DECLARE, 0, 0, 64 | (8 << 8)),
+                (OP_MEM_INITIAL, 0, -3, 2),
+                (OP_MEM_INITIAL, 0, 1, 7),
+                (OP_MEM_DECLARE, 1, 0, 64 | (8 << 8)),
+            ]
+        );
+        // The element mask is applied to the recorded value.
+        let masked = records
+            .iter()
+            .find(|r| r.kind == OP_MEM_WRITE && r.pc == 12)
+            .unwrap();
+        assert_eq!(
+            (
+                join_mem_address(masked.block_id, masked.iter_id),
+                masked.value
+            ),
+            (5, 44)
+        );
+        // The wide store records each byte cell.
+        let wide: Vec<(i64, i64)> = records
+            .iter()
+            .filter(|r| r.kind == OP_MEM_WRITE && r.pc == 13)
+            .map(|r| (join_mem_address(r.block_id, r.iter_id), r.value))
+            .collect();
+        assert_eq!(wide, vec![(20, 1), (21, 2), (22, 3), (23, 4)]);
+        // Map copies name their source; the new map is declared first.
+        let at_19: Vec<(u8, u32, i64)> = records
+            .iter()
+            .filter(|r| r.pc == 19 && r.kind != OP_PRE_PC)
+            .map(|r| (r.kind, r.var_id, r.value))
+            .collect();
+        assert_eq!(
+            at_19,
+            vec![(OP_MEM_DECLARE, 5, 64 | (8 << 8)), (OP_MEM_COPY, 5, 1)]
+        );
+        assert!(records
+            .iter()
+            .any(|r| r.kind == OP_MEM_CLEAR && r.pc == 20 && r.var_id == 0));
+
+        // Replaying the records reproduces every map's final contents (an
+        // uninitialized cell reads 0, so zero-valued cells are equivalent to
+        // absent ones).
+        let replayed = replay_memory_records(&records);
+        for (map_idx, map) in vm.memory_maps.iter().enumerate() {
+            let owner = vm.map_owner[map_idx];
+            let cells = replayed.get(&owner).expect("every map is declared");
+            let mut actual: Vec<(i64, i64)> = map.iter_init().filter(|(_, v)| *v != 0).collect();
+            let mut expected: Vec<(i64, i64)> = cells
+                .iter()
+                .map(|(a, v)| (*a, *v))
+                .filter(|(_, v)| *v != 0)
+                .collect();
+            actual.sort_unstable();
+            expected.sort_unstable();
+            assert_eq!(actual, expected, "map {}", map.name);
+        }
+        // Spot values: $N = copy of $M at 11, then memset 3..7 := 77, then the
+        // merge of $M's cells below 3 (-3 -> 2, 1 -> 7); $M after the clear
+        // holds only the store at 21.
+        let n = &replayed[&1];
+        assert_eq!(n.get(&20), None); // the wide store follows the copy
+        assert_eq!((3..7).map(|a| n[&a]).collect::<Vec<_>>(), vec![77; 4]);
+        assert_eq!((n[&-3], n[&1]), (2, 7));
+        assert_eq!(replayed[&5], *n);
+        assert_eq!(replayed[&0].iter().filter(|(_, v)| **v != 0).count(), 1);
+        assert_eq!(replayed[&0][&6], 1);
     }
 }

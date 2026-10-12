@@ -6,7 +6,8 @@
 //! SQLite read/modify/write loop that dominated large traces.
 
 use crate::raw_log::{
-    MAGIC, OP_INITIAL_SCALAR, OP_ITER_CONTEXT, OP_PRE_PC, OP_READ, OP_UNKNOWN_WRITE, OP_WRITE,
+    join_mem_address, MAGIC, OP_INITIAL_SCALAR, OP_ITER_CONTEXT, OP_MEM_CLEAR, OP_MEM_COPY,
+    OP_MEM_DECLARE, OP_MEM_INITIAL, OP_MEM_WRITE, OP_PRE_PC, OP_READ, OP_UNKNOWN_WRITE, OP_WRITE,
     RECORD_SIZE, VERSION,
 };
 use crossbeam_channel::{bounded, Receiver, Sender};
@@ -31,10 +32,14 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 // SWRL v2 inputs are intentionally rejected: publishing a v4 SQLite index from
 // an aggregate-only raw stream could mislabel missing PRE visits as authority.
 // "5": both lanes of the composed program are indexed ("4" dropped every
-// `.shadow` record).  Must match `TRACE_INDEX_VERSION` in
+// `.shadow` record).
+// "6": adds the memory-state tables (`trace_memory_maps`,
+// `trace_memory_timelines`, `trace_memory_copies`) built from the raw log's
+// D/N/M/C/K records.  Must match `TRACE_INDEX_VERSION` in
 // `src/state/trace_evidence.py`.
-const TRACE_INDEX_VERSION: &str = "5";
+const TRACE_INDEX_VERSION: &str = "6";
 const ORDERED_TRACE_VERSION: &str = "1";
+const MEMORY_TRACE_VERSION: &str = "1";
 
 const NUM_DECODERS: usize = 8;
 const NUM_PARSERS: usize = 4;
@@ -54,6 +59,7 @@ const KIND_BLOCK: u8 = 1;
 const KIND_OP: u8 = 2;
 const ORDERED_VISIT_MEMBER_SIZE: usize = 8;
 const ORDERED_SCALAR_MEMBER_SIZE: usize = 8 + 1 + 4 + 8;
+const ORDERED_MEMORY_MEMBER_SIZE: usize = 8 + 1 + 4 + 8 + 8;
 
 #[derive(Debug)]
 pub struct BuildResult {
@@ -156,6 +162,35 @@ struct OrderedBatch {
     var_names: Arc<Vec<String>>,
     visits: Vec<OrderedVisitChunk>,
     scalar_timelines: Vec<OrderedScalarChunk>,
+    memory_timelines: Vec<OrderedMemoryChunk>,
+    memory_maps: Vec<MemoryDeclaration>,
+    memory_copies: Vec<MemoryCopy>,
+}
+
+/// N/M/C records of one map in one decoded chunk:
+/// `le u64 seq, u8 kind, u32 pc, i64 address, i64 value` per event.
+struct OrderedMemoryChunk {
+    var_id: u32,
+    first_event_seq: u64,
+    last_event_seq: u64,
+    event_count: u32,
+    events: Vec<u8>,
+}
+
+/// One `D` record.
+struct MemoryDeclaration {
+    var_id: u32,
+    event_seq: u64,
+    index_bits: i64,
+    element_bits: i64,
+}
+
+/// One `K` record.
+struct MemoryCopy {
+    dst_var_id: u32,
+    src_var_id: u32,
+    event_seq: u64,
+    pc: u32,
 }
 
 struct OrderedVisitChunk {
@@ -800,6 +835,9 @@ fn parser_loop(
         let mut contexts_this_chunk = 0u64;
         let mut ordered_visits: FxHashMap<u32, OrderedVisitChunk> = FxHashMap::default();
         let mut ordered_scalars: FxHashMap<u32, OrderedScalarChunk> = FxHashMap::default();
+        let mut ordered_memory: FxHashMap<u32, OrderedMemoryChunk> = FxHashMap::default();
+        let mut memory_maps: Vec<MemoryDeclaration> = Vec::new();
+        let mut memory_copies: Vec<MemoryCopy> = Vec::new();
         let mut off = 0usize;
         while off + RECORD_SIZE <= chunk.bytes.len() {
             let record_ordinal = chunk
@@ -874,6 +912,57 @@ fn parser_loop(
 
             if kind == OP_PRE_PC {
                 push_ordered_visit(&mut ordered_visits, pc, event_seq);
+                continue;
+            }
+
+            // Memory-state records (raw_log.rs).  A malformed one cannot be
+            // skipped without corrupting every later cell resolution of its
+            // map, so it fails the build (the parser panic is reported as a
+            // build error).
+            if matches!(
+                kind,
+                OP_MEM_DECLARE | OP_MEM_INITIAL | OP_MEM_WRITE | OP_MEM_CLEAR | OP_MEM_COPY
+            ) {
+                assert!(
+                    (var_id as usize) < n_vars,
+                    "memory-state record names variable id {var_id} outside the var table"
+                );
+                match kind {
+                    OP_MEM_DECLARE => memory_maps.push(MemoryDeclaration {
+                        var_id,
+                        event_seq,
+                        index_bits: value & 0xff,
+                        element_bits: (value >> 8) & 0xff,
+                    }),
+                    OP_MEM_COPY => {
+                        assert!(
+                            value >= 0 && (value as usize) < n_vars,
+                            "memory-copy record names source id {value} outside the var table"
+                        );
+                        memory_copies.push(MemoryCopy {
+                            dst_var_id: var_id,
+                            src_var_id: value as u32,
+                            event_seq,
+                            pc,
+                        });
+                    }
+                    _ => {
+                        let address = if kind == OP_MEM_CLEAR {
+                            0
+                        } else {
+                            join_mem_address(block_id, iter_id)
+                        };
+                        push_ordered_memory(
+                            &mut ordered_memory,
+                            var_id,
+                            event_seq,
+                            kind,
+                            pc,
+                            address,
+                            value,
+                        );
+                    }
+                }
                 continue;
             }
 
@@ -968,16 +1057,26 @@ fn parser_loop(
             }
         }
 
-        if !ordered_visits.is_empty() || !ordered_scalars.is_empty() {
+        if !ordered_visits.is_empty()
+            || !ordered_scalars.is_empty()
+            || !ordered_memory.is_empty()
+            || !memory_maps.is_empty()
+            || !memory_copies.is_empty()
+        {
             let mut visits: Vec<_> = ordered_visits.into_values().collect();
             visits.sort_unstable_by_key(|chunk| chunk.pc);
             let mut scalar_timelines: Vec<_> = ordered_scalars.into_values().collect();
             scalar_timelines.sort_unstable_by_key(|chunk| chunk.var_id);
+            let mut memory_timelines: Vec<_> = ordered_memory.into_values().collect();
+            memory_timelines.sort_unstable_by_key(|chunk| chunk.var_id);
             let _ = batch_tx.send(ParserOutput::Ordered(OrderedBatch {
                 execution_id,
                 var_names: Arc::clone(&var_names),
                 visits,
                 scalar_timelines,
+                memory_timelines,
+                memory_maps,
+                memory_copies,
             }));
         }
 
@@ -1057,6 +1156,34 @@ fn push_ordered_scalar(
     chunk.events.extend_from_slice(&event_seq.to_le_bytes());
     chunk.events.push(kind);
     chunk.events.extend_from_slice(&pc.to_le_bytes());
+    chunk.events.extend_from_slice(&value.to_le_bytes());
+}
+
+#[inline]
+fn push_ordered_memory(
+    timelines: &mut FxHashMap<u32, OrderedMemoryChunk>,
+    var_id: u32,
+    event_seq: u64,
+    kind: u8,
+    pc: u32,
+    address: i64,
+    value: i64,
+) {
+    let chunk = timelines
+        .entry(var_id)
+        .or_insert_with(|| OrderedMemoryChunk {
+            var_id,
+            first_event_seq: event_seq,
+            last_event_seq: event_seq,
+            event_count: 0,
+            events: Vec::new(),
+        });
+    chunk.last_event_seq = event_seq;
+    chunk.event_count += 1;
+    chunk.events.extend_from_slice(&event_seq.to_le_bytes());
+    chunk.events.push(kind);
+    chunk.events.extend_from_slice(&pc.to_le_bytes());
+    chunk.events.extend_from_slice(&address.to_le_bytes());
     chunk.events.extend_from_slice(&value.to_le_bytes());
 }
 
@@ -1628,6 +1755,9 @@ struct SqliteTraceIndexWriter {
     context_stmt: *mut sqlite3_stmt,
     pre_visit_stmt: *mut sqlite3_stmt,
     scalar_timeline_stmt: *mut sqlite3_stmt,
+    memory_timeline_stmt: *mut sqlite3_stmt,
+    memory_map_stmt: *mut sqlite3_stmt,
+    memory_copy_stmt: *mut sqlite3_stmt,
     meta_stmt: *mut sqlite3_stmt,
 }
 
@@ -1653,6 +1783,9 @@ impl SqliteTraceIndexWriter {
             context_stmt: ptr::null_mut(),
             pre_visit_stmt: ptr::null_mut(),
             scalar_timeline_stmt: ptr::null_mut(),
+            memory_timeline_stmt: ptr::null_mut(),
+            memory_map_stmt: ptr::null_mut(),
+            memory_copy_stmt: ptr::null_mut(),
             meta_stmt: ptr::null_mut(),
         };
         writer.exec(
@@ -1693,6 +1826,31 @@ impl SqliteTraceIndexWriter {
                 events BLOB NOT NULL,
                 PRIMARY KEY (var, execution_id, first_event_seq)
             ) WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS trace_memory_maps (
+                var TEXT NOT NULL,
+                execution_id INTEGER NOT NULL,
+                declared_event_seq INTEGER NOT NULL,
+                index_bits INTEGER NOT NULL,
+                element_bits INTEGER NOT NULL,
+                PRIMARY KEY (var, execution_id)
+            ) WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS trace_memory_timelines (
+                var TEXT NOT NULL,
+                execution_id INTEGER NOT NULL,
+                first_event_seq INTEGER NOT NULL,
+                last_event_seq INTEGER NOT NULL,
+                event_count INTEGER NOT NULL,
+                events BLOB NOT NULL,
+                PRIMARY KEY (var, execution_id, first_event_seq)
+            ) WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS trace_memory_copies (
+                dst TEXT NOT NULL,
+                execution_id INTEGER NOT NULL,
+                event_seq INTEGER NOT NULL,
+                src TEXT NOT NULL,
+                pc INTEGER NOT NULL,
+                PRIMARY KEY (dst, execution_id, event_seq)
+            ) WITHOUT ROWID;
             CREATE TABLE IF NOT EXISTS trace_index_meta (
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
@@ -1718,6 +1876,20 @@ impl SqliteTraceIndexWriter {
              (var, execution_id, first_event_seq, last_event_seq, event_count, events) \
              VALUES(?, ?, ?, ?, ?, ?)",
         )?;
+        writer.memory_timeline_stmt = writer.prepare(
+            "INSERT INTO trace_memory_timelines\
+             (var, execution_id, first_event_seq, last_event_seq, event_count, events) \
+             VALUES(?, ?, ?, ?, ?, ?)",
+        )?;
+        writer.memory_map_stmt = writer.prepare(
+            "INSERT INTO trace_memory_maps\
+             (var, execution_id, declared_event_seq, index_bits, element_bits) \
+             VALUES(?, ?, ?, ?, ?)",
+        )?;
+        writer.memory_copy_stmt = writer.prepare(
+            "INSERT INTO trace_memory_copies\
+             (dst, execution_id, event_seq, src, pc) VALUES(?, ?, ?, ?, ?)",
+        )?;
         writer.meta_stmt =
             writer.prepare("INSERT OR REPLACE INTO trace_index_meta(key, value) VALUES(?, ?)")?;
         writer.set_meta("schema_version", TRACE_INDEX_VERSION)?;
@@ -1731,6 +1903,11 @@ impl SqliteTraceIndexWriter {
         writer.set_meta(
             "ordered_scalar_encoding",
             "le:u64-seq,u8-kind,u32-pc,i64-value",
+        )?;
+        writer.set_meta("memory_trace_version", MEMORY_TRACE_VERSION)?;
+        writer.set_meta(
+            "ordered_memory_encoding",
+            "le:u64-seq,u8-kind,u32-pc,i64-address,i64-value",
         )?;
         if let Some(bench) = bench {
             writer.set_meta("benchmark", bench)?;
@@ -1849,6 +2026,71 @@ impl SqliteTraceIndexWriter {
                 reset_and_clear(self.db, self.scalar_timeline_stmt)?;
             }
         }
+        let var_name = |var_id: u32| -> io::Result<&String> {
+            batch.var_names.get(var_id as usize).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "bad memory-state var id")
+            })
+        };
+        for timeline in &batch.memory_timelines {
+            if timeline.events.len() != timeline.event_count as usize * ORDERED_MEMORY_MEMBER_SIZE {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "packed memory-timeline chunk has an invalid size",
+                ));
+            }
+            let var = var_name(timeline.var_id)?;
+            unsafe {
+                bind_text(self.memory_timeline_stmt, 1, var)?;
+                bind_i64(self.memory_timeline_stmt, 2, batch.execution_id as i64)?;
+                bind_i64(
+                    self.memory_timeline_stmt,
+                    3,
+                    ordered_seq_as_i64(timeline.first_event_seq)?,
+                )?;
+                bind_i64(
+                    self.memory_timeline_stmt,
+                    4,
+                    ordered_seq_as_i64(timeline.last_event_seq)?,
+                )?;
+                bind_i64(self.memory_timeline_stmt, 5, timeline.event_count as i64)?;
+                bind_blob(self.memory_timeline_stmt, 6, &timeline.events)?;
+                step_done(self.db, self.memory_timeline_stmt)?;
+                reset_and_clear(self.db, self.memory_timeline_stmt)?;
+            }
+        }
+        for declaration in &batch.memory_maps {
+            let var = var_name(declaration.var_id)?;
+            unsafe {
+                bind_text(self.memory_map_stmt, 1, var)?;
+                bind_i64(self.memory_map_stmt, 2, batch.execution_id as i64)?;
+                bind_i64(
+                    self.memory_map_stmt,
+                    3,
+                    ordered_seq_as_i64(declaration.event_seq)?,
+                )?;
+                bind_i64(self.memory_map_stmt, 4, declaration.index_bits)?;
+                bind_i64(self.memory_map_stmt, 5, declaration.element_bits)?;
+                step_done(self.db, self.memory_map_stmt)?;
+                reset_and_clear(self.db, self.memory_map_stmt)?;
+            }
+        }
+        for copy in &batch.memory_copies {
+            let dst = var_name(copy.dst_var_id)?;
+            let src = var_name(copy.src_var_id)?;
+            unsafe {
+                bind_text(self.memory_copy_stmt, 1, dst)?;
+                bind_i64(self.memory_copy_stmt, 2, batch.execution_id as i64)?;
+                bind_i64(
+                    self.memory_copy_stmt,
+                    3,
+                    ordered_seq_as_i64(copy.event_seq)?,
+                )?;
+                bind_text(self.memory_copy_stmt, 4, src)?;
+                bind_i64(self.memory_copy_stmt, 5, copy.pc as i64)?;
+                step_done(self.db, self.memory_copy_stmt)?;
+                reset_and_clear(self.db, self.memory_copy_stmt)?;
+            }
+        }
         Ok(())
     }
 
@@ -1929,11 +2171,17 @@ impl SqliteTraceIndexWriter {
             sqlite3_finalize(self.context_stmt);
             sqlite3_finalize(self.pre_visit_stmt);
             sqlite3_finalize(self.scalar_timeline_stmt);
+            sqlite3_finalize(self.memory_timeline_stmt);
+            sqlite3_finalize(self.memory_map_stmt);
+            sqlite3_finalize(self.memory_copy_stmt);
             sqlite3_finalize(self.meta_stmt);
             self.insert_stmt = ptr::null_mut();
             self.context_stmt = ptr::null_mut();
             self.pre_visit_stmt = ptr::null_mut();
             self.scalar_timeline_stmt = ptr::null_mut();
+            self.memory_timeline_stmt = ptr::null_mut();
+            self.memory_map_stmt = ptr::null_mut();
+            self.memory_copy_stmt = ptr::null_mut();
             self.meta_stmt = ptr::null_mut();
             if sqlite3_close(self.db) != SQLITE_OK {
                 return Err(sqlite_error(self.db, "sqlite3_close"));
@@ -1958,6 +2206,15 @@ impl Drop for SqliteTraceIndexWriter {
             }
             if !self.scalar_timeline_stmt.is_null() {
                 sqlite3_finalize(self.scalar_timeline_stmt);
+            }
+            if !self.memory_timeline_stmt.is_null() {
+                sqlite3_finalize(self.memory_timeline_stmt);
+            }
+            if !self.memory_map_stmt.is_null() {
+                sqlite3_finalize(self.memory_map_stmt);
+            }
+            if !self.memory_copy_stmt.is_null() {
+                sqlite3_finalize(self.memory_copy_stmt);
             }
             if !self.meta_stmt.is_null() {
                 sqlite3_finalize(self.meta_stmt);

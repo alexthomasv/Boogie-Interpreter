@@ -41,6 +41,24 @@ SWRL v3 preserves the legacy W/R/I records and adds:
 Physical decompressed record order is the authoritative event order. There is
 deliberately no sequence field: each execution owns one append-only writer and
 all zstd frame boundaries are record-aligned.
+
+Memory-state records (additive within v3; readers skip kinds they do not
+define).  ``var_id`` is the memory-map variable:
+
+* D: the map exists from here on; ``value = index_bits | element_bits << 8``.
+  Emitted once per map before its other memory records (entry snapshot, or
+  when a map-to-map assignment creates the variable's map).
+* N: one initialized cell of the entry memory state (pc 0).
+* M: the post-statement value of one cell the statement at ``pc`` may have
+  changed (store, wide store, memset/memcpy/memmove, external read).
+* N/M carry the cell address (reduced by the map's index mask) split as
+  ``block_id`` = low 32 bits, ``iter_id`` = high 32 bits; ``value`` is the
+  cell value (reduced by the element mask).
+* C: every cell of the map now reads 0.
+* K: the map now holds a copy of map ``value`` (a variable id).
+
+The native VM (``native/src/raw_log.rs``) is the producer; this module only
+mirrors the constants.
 """
 
 from __future__ import annotations
@@ -63,6 +81,11 @@ OP_ITER_CONTEXT = ord("I")
 OP_INITIAL_SCALAR = ord("S")
 OP_PRE_PC = ord("P")
 OP_UNKNOWN_WRITE = ord("U")
+OP_MEM_DECLARE = ord("D")
+OP_MEM_INITIAL = ord("N")
+OP_MEM_WRITE = ord("M")
+OP_MEM_CLEAR = ord("C")
+OP_MEM_COPY = ord("K")
 NO_VAR_ID = 0xFFFFFFFF
 UNKNOWN_REASON_BIG_INT = 1
 

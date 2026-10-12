@@ -1,6 +1,7 @@
 use crate::opcodes::{BlockId, VarId};
 use crate::raw_log::{
-    RawLogWriter, NO_VAR_ID, OP_INITIAL_SCALAR, OP_ITER_CONTEXT, OP_PRE_PC, OP_UNKNOWN_WRITE,
+    split_mem_address, RawLogWriter, NO_VAR_ID, OP_INITIAL_SCALAR, OP_ITER_CONTEXT, OP_MEM_CLEAR,
+    OP_MEM_COPY, OP_MEM_DECLARE, OP_MEM_INITIAL, OP_MEM_WRITE, OP_PRE_PC, OP_UNKNOWN_WRITE,
 };
 pub use crate::raw_log::{OP_READ, OP_WRITE, UNKNOWN_REASON_BIG_INT};
 
@@ -238,6 +239,84 @@ impl TraceAccumulator {
         };
         if let Err(e) = w.record(OP_UNKNOWN_WRITE, var_id, pc, block_id, reason, context_id) {
             panic!("raw unknown-write trace failed: {}", e);
+        }
+    }
+
+    /// Whether memory-state records are written (a raw log is attached).
+    #[inline]
+    pub fn records_memory(&self) -> bool {
+        self.raw_log.is_some()
+    }
+
+    /// `D`: memory map `map_var` exists from here on with these widths.
+    pub fn record_mem_declare(
+        &mut self,
+        map_var: VarId,
+        pc: u32,
+        block_id: BlockId,
+        index_bits: u8,
+        element_bits: u8,
+    ) {
+        let w = match self.raw_log.as_mut() {
+            Some(w) => w,
+            None => return,
+        };
+        let value = index_bits as i64 | ((element_bits as i64) << 8);
+        if let Err(e) = w.record(OP_MEM_DECLARE, map_var, pc, block_id, value, 0) {
+            panic!("raw memory-declare trace write failed: {}", e);
+        }
+    }
+
+    /// `N` (entry state, `initial == true`) or `M`: one cell's value.
+    #[inline]
+    pub fn record_mem_cell(
+        &mut self,
+        initial: bool,
+        map_var: VarId,
+        pc: u32,
+        address: i64,
+        value: i64,
+    ) {
+        let w = match self.raw_log.as_mut() {
+            Some(w) => w,
+            None => return,
+        };
+        let (low, high) = split_mem_address(address);
+        let kind = if initial {
+            OP_MEM_INITIAL
+        } else {
+            OP_MEM_WRITE
+        };
+        if let Err(e) = w.record(kind, map_var, pc, low, value, high) {
+            panic!("raw memory-cell trace write failed: {}", e);
+        }
+    }
+
+    /// `C`: every cell of `map_var` now reads 0.
+    pub fn record_mem_clear(&mut self, map_var: VarId, pc: u32, block_id: BlockId) {
+        let w = match self.raw_log.as_mut() {
+            Some(w) => w,
+            None => return,
+        };
+        if let Err(e) = w.record(OP_MEM_CLEAR, map_var, pc, block_id, 0, 0) {
+            panic!("raw memory-clear trace write failed: {}", e);
+        }
+    }
+
+    /// `K`: `map_var` now holds a copy of `source_var`'s map.
+    pub fn record_mem_copy(
+        &mut self,
+        map_var: VarId,
+        source_var: VarId,
+        pc: u32,
+        block_id: BlockId,
+    ) {
+        let w = match self.raw_log.as_mut() {
+            Some(w) => w,
+            None => return,
+        };
+        if let Err(e) = w.record(OP_MEM_COPY, map_var, pc, block_id, source_var as i64, 0) {
+            panic!("raw memory-copy trace write failed: {}", e);
         }
     }
 

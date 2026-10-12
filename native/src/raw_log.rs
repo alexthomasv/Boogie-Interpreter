@@ -36,6 +36,31 @@
 //! order.  There is deliberately no redundant sequence field: writers append
 //! from one execution thread, and frame boundaries are record-aligned.
 //!
+//! Memory-state events (additive within SWRL v3; every reader skips kinds it
+//! does not define, so a log without them stays readable and carries no
+//! memory authority).  `var_id` is always the memory-map variable:
+//!
+//! * `D` — the map exists from this point: `value = index_bits |
+//!   element_bits << 8`.  Emitted once per map, before any other memory event
+//!   of that map (in the entry snapshot, or when a map-to-map assignment
+//!   creates the variable's map).  A map's `D` is the authority that every
+//!   later mutation of that map in this execution is recorded.
+//! * `N` — one initialized cell of the entry memory state (pc 0).
+//! * `M` — the post-statement value of one cell that the statement at `pc`
+//!   may have changed (store, wide store, memset/memcpy/memmove, external
+//!   read).  Cells outside the recorded set are unchanged by that operation.
+//! * For `N` and `M` the cell address (already reduced by the map's index
+//!   mask: exactly the key the VM stores) is split over the two u32 fields,
+//!   `block_id` = low 32 bits and `iter_id` = high 32 bits; `value` is the
+//!   cell value (already reduced by the element mask).
+//! * `C` — every cell of the map now reads 0 (havoc/clear of a map).
+//! * `K` — the map was replaced by a copy of map `value` (a variable id):
+//!   every cell now holds what that source map held immediately before this
+//!   record.
+//!
+//! An uninitialized cell reads 0 in the VM, so a cell with no `N`/`M` since
+//! the map's `D` (and no later `C`/`K`) reads 0.
+//!
 //! All fields are little-endian. The byte stream is wrapped in one or
 //! more zstd frames concatenated into a single file. Each frame is
 //! 25-byte-record-aligned (frames are closed only on record boundaries)
@@ -59,6 +84,26 @@ pub const OP_ITER_CONTEXT: u8 = b'I';
 pub const OP_INITIAL_SCALAR: u8 = b'S';
 pub const OP_PRE_PC: u8 = b'P';
 pub const OP_UNKNOWN_WRITE: u8 = b'U';
+/// Memory-state events (see the module documentation).
+pub const OP_MEM_DECLARE: u8 = b'D';
+pub const OP_MEM_INITIAL: u8 = b'N';
+pub const OP_MEM_WRITE: u8 = b'M';
+pub const OP_MEM_CLEAR: u8 = b'C';
+pub const OP_MEM_COPY: u8 = b'K';
+
+/// Split a cell address over the `block_id` (low) / `iter_id` (high) fields
+/// of an `N` or `M` record.
+#[inline]
+pub fn split_mem_address(address: i64) -> (u32, u32) {
+    let bits = address as u64;
+    (bits as u32, (bits >> 32) as u32)
+}
+
+/// Inverse of [`split_mem_address`].
+#[inline]
+pub fn join_mem_address(low: u32, high: u32) -> i64 {
+    (((high as u64) << 32) | low as u64) as i64
+}
 
 /// Sentinel in the `var_id` field for events (currently `P`) that are tied to
 /// a program point rather than a variable.

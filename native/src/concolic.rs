@@ -2026,11 +2026,8 @@ impl<'a> Engine<'a> {
                 } else {
                     let new_name = self.vm.var_names[vid].to_string();
                     let copied = self.vm.memory_maps[map_idx].copy_with_name(new_name);
-                    let new_idx = self.vm.memory_maps.len();
-                    self.vm.memory_maps.push(copied);
+                    self.vm.push_memory_map(var_id, copied);
                     self.sym_maps.push(self.sym_maps[map_idx].clone());
-                    self.vm.var_to_map.insert(var_id, new_idx);
-                    self.vm.vars[vid] = Value::Map(new_idx);
                 }
             }
         }
