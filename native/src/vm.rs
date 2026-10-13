@@ -360,12 +360,15 @@ impl VM {
     /// states of the model.  When the condition holds, nothing changes.
     /// When it is false:
     /// * if at least one variable it reads is free, no free variable it reads
-    ///   has been read by the run, and it reads no memory, the model contains
-    ///   this same run with other values for those free variables: each is
-    ///   recorded unknown (`U`, `UNKNOWN_REASON_VERIFIER_ASSUME`) until its
-    ///   next assignment, and a statement that reads one first ends the run
-    ///   (`verifier_assume_value`).  The assumption is taken to be
-    ///   satisfiable by some values of them;
+    ///   has been read by the run, it reads no memory, and other values of
+    ///   those free variables provably satisfy it
+    ///   (`verifier_assumption_solvable`), the model contains this same run
+    ///   with such values: each free variable it reads is recorded unknown
+    ///   (`U`, `UNKNOWN_REASON_VERIFIER_ASSUME`) until its next assignment,
+    ///   and a statement that reads one first ends the run
+    ///   (`verifier_assume_value`);
+    /// * if only the satisfying values cannot be shown, the run ends here
+    ///   (`verifier_assume_unsolved`);
     /// * otherwise the run has left the model and ends here
     ///   (`verifier_assume`).  So does an assumption the VM cannot evaluate
     ///   (`verifier_assume_unevaluated`).
@@ -404,17 +407,9 @@ impl VM {
                 _ => {}
             }
         }
-        let saved_log_read = self.log_read;
-        self.log_read = false;
-        self.evaluating_verifier_assume = true;
-        let holds = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.eval_bool(expr, program)
-        }));
-        self.evaluating_verifier_assume = false;
-        self.log_read = saved_log_read;
-        let holds = match holds {
-            Ok(holds) => holds,
-            Err(_) => {
+        let holds = match self.eval_verifier_condition(expr, program) {
+            Some(holds) => holds,
+            None => {
                 let detail = self.describe_assume_expr(expr, program);
                 return leave(self, "verifier_assume_unevaluated", detail);
             }
@@ -431,6 +426,10 @@ impl VM {
             let detail = self.describe_assume_expr(expr, program);
             return leave(self, "verifier_assume", detail);
         }
+        if !self.verifier_assumption_solvable(expr, &free, program) {
+            let detail = self.describe_assume_expr(expr, program);
+            return leave(self, "verifier_assume_unsolved", detail);
+        }
         for vid in free {
             self.constrained[vid as usize] = true;
             if !self.no_trace {
@@ -443,6 +442,63 @@ impl VM {
             }
         }
         Ok(())
+    }
+
+    /// Evaluate a verifier assumption's condition without tracing or counting
+    /// its reads as the run's; `None` when the VM cannot evaluate it.
+    fn eval_verifier_condition(&mut self, expr: &Expr, program: &CompiledProgram) -> Option<bool> {
+        let saved_log_read = self.log_read;
+        self.log_read = false;
+        self.evaluating_verifier_assume = true;
+        let holds = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.eval_bool(expr, program)
+        }));
+        self.evaluating_verifier_assume = false;
+        self.log_read = saved_log_read;
+        holds.ok()
+    }
+
+    /// Whether a false verifier assumption holds for other values of the free
+    /// variables `free`, every other variable keeping this run's value.
+    ///
+    /// Decided by form only.  The condition is split into conjuncts (`&&`,
+    /// and the lowering's `(if C then 1 else 0) == 1` is read as `C`).  Each
+    /// conjunct false on this run must be an equality one side of which is a
+    /// variable of `free` occurring nowhere else in the assumption.  Giving
+    /// each such variable the value of its equality's other side makes that
+    /// conjunct true and changes no other conjunct (none reads it), so the
+    /// whole assumption holds.  Any other form is not decided here: `false`.
+    fn verifier_assumption_solvable(
+        &mut self,
+        expr: &Expr,
+        free: &[VarId],
+        program: &CompiledProgram,
+    ) -> bool {
+        let mut conjuncts: Vec<&Expr> = Vec::new();
+        collect_conjuncts(expr, &mut conjuncts);
+        let mut occurrences: FxHashMap<VarId, usize> = FxHashMap::default();
+        count_var_occurrences(expr, &mut occurrences);
+        let solvable_side = |side: &Expr| match side {
+            Expr::Var(vid) => free.contains(vid) && occurrences.get(vid) == Some(&1),
+            _ => false,
+        };
+        let mut solved_any = false;
+        for conjunct in conjuncts {
+            match self.eval_verifier_condition(conjunct, program) {
+                Some(true) => continue,
+                Some(false) => {}
+                None => return false,
+            }
+            match conjunct {
+                Expr::BinOp {
+                    op: BinOp::Eq,
+                    lhs,
+                    rhs,
+                } if solvable_side(lhs) || solvable_side(rhs) => solved_any = true,
+                _ => return false,
+            }
+        }
+        solved_any
     }
 
     /// Materialize the current block's name. Only used on error paths and at
@@ -2439,9 +2495,6 @@ pub enum EvalResult {
     MapRef(usize),
 }
 
-/// Fold an exact integer back into an `EvalResult`, preserving the
-/// "Big only when outside i64" invariant maintained by `builtins::int`.
-#[inline]
 /// The variables an expression reads, deduplicated, and whether it reads
 /// memory (a load or store).
 fn collect_expr_vars(expr: &Expr, vars: &mut Vec<VarId>, reads_memory: &mut bool) {
@@ -2483,6 +2536,85 @@ fn collect_expr_vars(expr: &Expr, vars: &mut Vec<VarId>, reads_memory: &mut bool
     }
 }
 
+/// `C` when `expr` is the lowering's integer form of a condition,
+/// `(if C then 1 else 0) == 1` (either side), applied repeatedly; `expr`
+/// itself otherwise.
+fn unwrap_int_condition(expr: &Expr) -> &Expr {
+    if let Expr::BinOp {
+        op: BinOp::Eq,
+        lhs,
+        rhs,
+    } = expr
+    {
+        for (ite, one) in [(lhs, rhs), (rhs, lhs)] {
+            if let (Expr::IfThenElse { cond, then_, else_ }, Expr::Const(1)) =
+                (ite.as_ref(), one.as_ref())
+            {
+                if matches!(then_.as_ref(), Expr::Const(1))
+                    && matches!(else_.as_ref(), Expr::Const(0))
+                {
+                    return unwrap_int_condition(cond);
+                }
+            }
+        }
+    }
+    expr
+}
+
+/// The conjuncts of a condition: `&&` flattened, each read through
+/// `unwrap_int_condition`.
+fn collect_conjuncts<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
+    let expr = unwrap_int_condition(expr);
+    if let Expr::BinOp {
+        op: BinOp::And,
+        lhs,
+        rhs,
+    } = expr
+    {
+        collect_conjuncts(lhs, out);
+        collect_conjuncts(rhs, out);
+    } else {
+        out.push(expr);
+    }
+}
+
+/// How many times each variable occurs in an expression.
+fn count_var_occurrences(expr: &Expr, counts: &mut FxHashMap<VarId, usize>) {
+    match expr {
+        Expr::Var(vid) => *counts.entry(*vid).or_insert(0) += 1,
+        Expr::Const(_) | Expr::ConstBig(_) | Expr::Bool(_) | Expr::IsExternal => {}
+        Expr::BinOp { lhs, rhs, .. } => {
+            count_var_occurrences(lhs, counts);
+            count_var_occurrences(rhs, counts);
+        }
+        Expr::Builtin { args, .. } => {
+            for arg in args {
+                count_var_occurrences(arg, counts);
+            }
+        }
+        Expr::Store {
+            map, index, value, ..
+        } => {
+            count_var_occurrences(map, counts);
+            count_var_occurrences(index, counts);
+            count_var_occurrences(value, counts);
+        }
+        Expr::Load { map, index, .. } => {
+            count_var_occurrences(map, counts);
+            count_var_occurrences(index, counts);
+        }
+        Expr::IfThenElse { cond, then_, else_ } => {
+            count_var_occurrences(cond, counts);
+            count_var_occurrences(then_, counts);
+            count_var_occurrences(else_, counts);
+        }
+        Expr::Not(inner) => count_var_occurrences(inner, counts),
+    }
+}
+
+/// Fold an exact integer back into an `EvalResult`, preserving the
+/// "Big only when outside i64" invariant maintained by `builtins::int`.
+#[inline]
 fn z_to_eval(z: Z) -> EvalResult {
     match z {
         Z::S(v) => EvalResult::Scalar(v),
@@ -3416,5 +3548,90 @@ mod tests {
         assert_eq!(reason(&status), Some(("verifier_assume_unevaluated", 11)));
         let (status, _) = run_verifier_assume_program(&program, false);
         assert!(matches!(status, ExecutionStatus::Completed));
+    }
+
+    fn int_condition(cond: Expr) -> Expr {
+        // The lowering's integer form of a condition: `(if C then 1 else 0) == 1`.
+        eq(
+            Box::new(Expr::IfThenElse {
+                cond: Box::new(cond),
+                then_: Box::new(Expr::Const(1)),
+                else_: Box::new(Expr::Const(0)),
+            }),
+            Box::new(Expr::Const(1)),
+        )
+    }
+
+    fn binop(op: BinOp, lhs: Box<Expr>, rhs: Box<Expr>) -> Box<Expr> {
+        Box::new(Expr::BinOp { op, lhs, rhs })
+    }
+
+    #[test]
+    fn a_loop_invariant_over_two_unassigned_snapshots_makes_both_unknown() {
+        // aead's shape: `(if ($p.pre == ($i + ($n - $q))) then 1 else 0) == 1`
+        // with `$p.pre` and `$q` never assigned: `$p.pre := $i + ($n - $q)`
+        // satisfies it for the stand-in `$q`.
+        let program = verifier_assume_program(vec![Stmt::VerifierAssume {
+            expr: Some(int_condition(eq(
+                var(2),
+                binop(BinOp::Add, var(1), binop(BinOp::Sub, var(0), var(4))),
+            ))),
+        }]);
+        let (status, records) = run_verifier_assume_program(&program, true);
+        assert!(matches!(status, ExecutionStatus::Completed));
+        assert_eq!(verifier_unknowns(&records), vec![(2, 11), (4, 11)]);
+    }
+
+    #[test]
+    fn a_false_assumption_its_free_variables_cannot_be_shown_to_satisfy_ends_the_run() {
+        // `$p.pre == $p.pre + 1` has no solution; `$p.pre > $i` is not an
+        // equality; `$p.pre == $i && $p.pre == $n` reads `$p.pre` twice.
+        for cond in [
+            eq(var(2), binop(BinOp::Add, var(2), Box::new(Expr::Const(1)))),
+            Expr::BinOp {
+                op: BinOp::Gt,
+                lhs: var(2),
+                rhs: var(1),
+            },
+            Expr::BinOp {
+                op: BinOp::And,
+                lhs: Box::new(eq(var(2), var(1))),
+                rhs: Box::new(eq(var(2), var(0))),
+            },
+        ] {
+            let program = verifier_assume_program(vec![
+                Stmt::VerifierAssume {
+                    expr: Some(int_condition(cond)),
+                },
+                Stmt::Assign1 {
+                    lhs: 3,
+                    rhs: Expr::Const(1),
+                },
+            ]);
+            let (status, records) = run_verifier_assume_program(&program, true);
+            assert_eq!(reason(&status), Some(("verifier_assume_unsolved", 11)));
+            assert!(verifier_unknowns(&records).is_empty());
+            assert!(records.iter().all(|r| r.pc < 12));
+        }
+    }
+
+    #[test]
+    fn each_false_conjunct_is_solved_by_its_own_free_variable() {
+        // `$p.pre == $i && $q == $n`: both false on the stand-ins 0, each
+        // solved by its own variable; a true conjunct needs no solution.
+        let program = verifier_assume_program(vec![Stmt::VerifierAssume {
+            expr: Some(Expr::BinOp {
+                op: BinOp::And,
+                lhs: Box::new(int_condition(eq(var(2), var(1)))),
+                rhs: Box::new(Expr::BinOp {
+                    op: BinOp::And,
+                    lhs: Box::new(eq(var(4), var(0))),
+                    rhs: Box::new(eq(var(0), Box::new(Expr::Const(4)))),
+                }),
+            }),
+        }]);
+        let (status, records) = run_verifier_assume_program(&program, true);
+        assert!(matches!(status, ExecutionStatus::Completed));
+        assert_eq!(verifier_unknowns(&records), vec![(2, 11), (4, 11)]);
     }
 }
