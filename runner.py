@@ -887,11 +887,13 @@ def run_native(program, program_inputs, input_name, raw_log_path, *,
                debug_logger=None, prepared=None,
                return_memory_summary=True,
                quiet=True, max_steps=0, return_scalar_summary=False,
-               return_raw_memory=False):
+               return_raw_memory=False, check_verifier_assumes=False):
     """Run the current Rust interpreter with canonical ``ProgramInputs``.
 
     Returns ``explored_blocks`` by default. With ``return_status=True``, returns
     the native result dict including ``status`` and any violation metadata.
+    ``check_verifier_assumes`` makes the VM evaluate the verifier assumptions
+    it otherwise skips (``interpreter.utils.inputs.checks_verifier_assumes``).
     """
     from interpreter.utils.inputs import ProgramInputs
 
@@ -946,6 +948,7 @@ def run_native(program, program_inputs, input_name, raw_log_path, *,
             # The runner never reads the per-entry block sequence and on
             # long runs it is tens of millions of PyStrings — skip it.
             return_block_sequence=False,
+            check_verifier_assumes=check_verifier_assumes,
         )
     finally:
         for key, old in old_env.items():
@@ -1001,17 +1004,22 @@ def _run_entry_precondition_execution(
         program, program_inputs, input_name, *, debug_logger, **kwargs):
     """Run an execution whose lanes satisfy the entry precondition.
 
-    Returns the explored blocks.  When the execution reaches an assertion
-    that fails, or an assumption other than the entry ``requires`` that does
-    not hold (for example where its lanes would branch differently), the
-    composed program ends there: the steps recorded before that statement
-    are steps of an execution from a precondition state, so they are kept as
-    this input's trace and the blocks explored so far are returned.  Every
-    other outcome is reported exactly as :func:`run_native` reports it.
+    The VM evaluates the verifier assumptions it otherwise skips
+    (``check_verifier_assumes``), so the run stays a run of the verifier's
+    model.  Returns the explored blocks.  When the execution reaches an
+    assertion that fails, an assumption other than the entry ``requires``
+    that does not hold (for example where its lanes would branch
+    differently), or a verifier assumption that takes it out of the model,
+    the composed program has no continuation there: the steps recorded
+    before that statement are steps of the model from a precondition state,
+    so they are kept as this input's trace and the blocks explored so far are
+    returned.  Every other outcome is reported exactly as :func:`run_native`
+    reports it.
     """
     result = run_native(
         program, program_inputs, input_name,
-        debug_logger=debug_logger, return_status=True, **kwargs)
+        debug_logger=debug_logger, return_status=True,
+        check_verifier_assumes=True, **kwargs)
     native = NativeResult.from_dict(result)
     if not (
         native.status == "assert_violation"
@@ -1020,12 +1028,13 @@ def _run_entry_precondition_execution(
     ):
         return _finish_native_result(result, return_status=False)
     explored = result["explored_blocks"]
-    print(f"[LANE_DIVERGENCE] input={input_name} status={native.status} "
+    print(f"[ENTRY_PRECONDITION_PREFIX] input={input_name} "
+          f"status={native.status} "
           f"pc={native.violation_pc} block={native.violation_block!r} "
           f"reason={native.invalid_reason or 'assert'} "
           f"explored_blocks={len(explored)}")
     (debug_logger or DebugLogger.disabled()).event(
-        "exec", "input_lane_divergence", status=native.status,
+        "exec", "input_entry_precondition_prefix", status=native.status,
         pc=native.violation_pc, block=native.violation_block,
         reason=native.invalid_reason)
     return explored
@@ -1057,7 +1066,7 @@ def process_single_input(input_file, test_name, test_path, *,
         print(f"Processing input file: {input_file}")
         from interpreter.utils.input_parser import parse_input_file, get_bpl_field_sizes
         from interpreter.utils.inputs import (
-            ENTRY_LANE_PRECONDITION,
+            checks_verifier_assumes,
             classify_entry_lanes,
             complete_declared_shadow_inputs,
             entry_lane_contract,
@@ -1070,15 +1079,17 @@ def process_single_input(input_file, test_name, test_path, *,
         print(f"[TRACE_LANES] input={input_name} relation={lanes.relation}")
         debug.event("exec", "input_lanes", relation=lanes.relation,
                     detail=lanes.detail)
-        # An execution whose lanes satisfy the entry precondition may reach a
-        # statement where the lanes part (a branch or address assertion
-        # relating them, or a lane-relating assume): the self-composed program
-        # stops there.  Every step recorded before that statement is a step of
-        # an execution from a precondition state, so the recorded prefix is
-        # published with its explored blocks.  A diagnostic (instrumented) run
-        # keeps its own assertion semantics.
+        # An execution whose lanes satisfy the entry precondition with drawn
+        # private lanes runs model-faithful (the VM checks the verifier
+        # assumptions it otherwise skips) and may reach a statement where the
+        # model has no continuation: an assertion relating its lanes where they
+        # part, a lane-relating assume, or a verifier assumption it does not
+        # satisfy.  Every step recorded before that statement is a step of the
+        # model from a precondition state, so the recorded prefix is published
+        # with its explored blocks.  A diagnostic (instrumented) run keeps its
+        # own assertion semantics; every other execution runs as before.
         keep_divergent_prefix = (
-            lanes.relation == ENTRY_LANE_PRECONDITION
+            checks_verifier_assumes(lanes.relation)
             and not (_INJECTED_ASSERTS or _INJECT_ASSERT_SPECS
                      or _INJECT_ASSERT_AST_SPECS or _PROBE_BLOCK_SPECS)
         )

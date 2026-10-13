@@ -22,15 +22,19 @@ from interpreter.utils.inputs import (
     ENTRY_LANE_OUTSIDE_PRECONDITION,
     ENTRY_LANE_PRECONDITION,
     ENTRY_LANE_PRIVATE_COPY,
+    ENTRY_LANE_PUBLIC_COPY,
+    ENTRY_LANE_RELATIONS,
     ENTRY_LANE_UNRESOLVED,
     Input,
     PrivateRegion,
     ProgramInputs,
+    checks_verifier_assumes,
     classify_entry_lanes,
     complete_declared_shadow_inputs,
     draw_distinct_bytes,
     draw_distinct_scalar,
     entry_lane_contract,
+    scalar_in_declared_domain,
 )
 
 _KEY_PROGRAM = """
@@ -76,7 +80,7 @@ def test_private_in_ranges_resolve_to_entry_inputs():
     assert contract.resolved
     assert contract.private_regions == (
         PrivateRegion("$k", "buffer", offset=2, byte_size=4),
-        PrivateRegion("$s", "scalar"),
+        PrivateRegion("$s", "scalar", bits=64),
     )
     assert contract.private_params == ("$k", "$s")
     assert contract.shadow_params == frozenset(
@@ -143,7 +147,7 @@ def test_lanes_outside_the_precondition_are_named(shadow, s_shadow, n_shadow, de
     assert detail in relation.detail
 
 
-def test_without_private_inputs_equal_lanes_satisfy_the_precondition():
+def test_without_private_inputs_equal_lanes_are_a_public_copy():
     program = parse_boogie("""
 procedure main($n: i64, $n.shadow: i64);
 requires {:public_in $n} true;
@@ -155,8 +159,57 @@ entry:
     inputs = complete_declared_shadow_inputs(program, ProgramInputs(
         {"$n": Input(name="$n", private=False, value=4)}))
 
-    assert classify_entry_lanes(
-        entry_lane_contract(program), inputs).relation == ENTRY_LANE_PRECONDITION
+    relation = classify_entry_lanes(entry_lane_contract(program), inputs)
+    # The precondition holds, but no private lane was drawn: such an
+    # execution runs and is read exactly as a lane copy always was.
+    assert relation.relation == ENTRY_LANE_PUBLIC_COPY
+    assert not checks_verifier_assumes(relation.relation)
+
+
+def test_only_entry_precondition_executions_run_model_faithful():
+    assert [relation for relation in ENTRY_LANE_RELATIONS
+            if checks_verifier_assumes(relation)] == [ENTRY_LANE_PRECONDITION]
+
+
+_FLAG_PROGRAM = """
+procedure main($b: i1, $b.shadow: i1, $w: i8, $w.shadow: i8);
+requires {:private_in $b} true;
+requires {:private_in $w} true;
+implementation {:entrypoint} main($b: i1, $b.shadow: i1, $w: i8, $w.shadow: i8) {
+entry:
+  return;
+}
+"""
+
+
+def test_a_private_scalar_is_drawn_and_classified_within_its_declared_width():
+    program = parse_boogie(_FLAG_PROGRAM)
+    contract = entry_lane_contract(program)
+    assert contract.private_regions == (
+        PrivateRegion("$b", "scalar", bits=1),
+        PrivateRegion("$w", "scalar", bits=8),
+    )
+    for seed in range(50):
+        assert draw_distinct_scalar(0, random.Random(seed), bits=1) == 1
+        assert draw_distinct_scalar(1, random.Random(seed), bits=1) == 0
+        assert 0 <= draw_distinct_scalar(255, random.Random(seed), bits=8) < 255
+
+    def lanes(b, b_shadow, w=7, w_shadow=9):
+        return classify_entry_lanes(contract, ProgramInputs({
+            "$b": Input(name="$b", private=True, value=b),
+            "$b.shadow": Input(name="$b.shadow", private=True, value=b_shadow),
+            "$w": Input(name="$w", private=True, value=w),
+            "$w.shadow": Input(name="$w.shadow", private=True, value=w_shadow),
+        }))
+
+    assert lanes(0, 1).relation == ENTRY_LANE_PRECONDITION
+    # The verifier types an i1 secret {0, 1}: 137 is no value of it.
+    outside = lanes(0, 137)
+    assert outside.relation == ENTRY_LANE_OUTSIDE_PRECONDITION
+    assert "outside its declared 1-bit type" in outside.detail
+    assert lanes(0, 1, w_shadow=256).relation == ENTRY_LANE_OUTSIDE_PRECONDITION
+    assert scalar_in_declared_domain(-1, 8) and not scalar_in_declared_domain(256, 8)
+    assert scalar_in_declared_domain(10 ** 30, None)
 
 
 def test_the_distinct_draw_is_deterministic_independent_and_exact():
@@ -318,10 +371,10 @@ def test_runner_keeps_the_prefix_of_a_faithful_execution_that_diverges(
     assert marker.read_text().split() == sorted(explored)
     assert (trace_dir / f"{name}.trace.raw.zst").stat().st_size > 0
     if relation == ENTRY_LANE_PRECONDITION:
-        assert (f"[LANE_DIVERGENCE] input={name} status=assert_violation "
-                "pc=3") in out
+        assert (f"[ENTRY_PRECONDITION_PREFIX] input={name} "
+                "status=assert_violation pc=3") in out
     else:
-        assert "[LANE_DIVERGENCE]" not in out
+        assert "[ENTRY_PRECONDITION_PREFIX]" not in out
 
 
 def test_runner_still_drops_a_lane_copy_that_fails_an_assertion(
@@ -367,3 +420,109 @@ def test_runner_refuses_a_faithful_input_that_violates_the_entry_requires(
         runner.process_single_input(
             input_file, test_name="demo", test_path=tmp_path / "demo.pkl",
             program=program, field_sizes={})
+
+
+_PUBLIC_PROGRAM = """
+procedure main($x: i64, $x.shadow: i64);
+requires {:public_in $x} true;
+requires ($x == $x.shadow);
+implementation {:entrypoint} main($x: i64, $x.shadow: i64) {
+entry:
+  CHECK;
+  return;
+}
+"""
+
+
+@pytest.mark.parametrize("check", ["assert ($x == 5)", "assume ($x > 5)"])
+def test_a_target_without_private_inputs_rejects_inputs_as_before(
+        monkeypatch, tmp_path, capsys, check):
+    """No private lane is drawn there, so nothing about its runs changes:
+    a failing assertion drops the input and a failing assumption raises."""
+    pytest.importorskip("swoosh_interp")
+    from interpreter import runner
+    from interpreter.errors import AssumeViolation
+
+    monkeypatch.setenv("SWOOSH_OUT_DIR", str(tmp_path / "out"))
+    monkeypatch.chdir(tmp_path)
+    program = parse_boogie(_PUBLIC_PROGRAM.replace("CHECK", check))
+    input_file = tmp_path / "seed_00.input"
+    input_file.write_text("// @params x:$x\nsize_t x = 2;\n")
+
+    if check.startswith("assume"):
+        with pytest.raises(AssumeViolation):
+            runner.process_single_input(
+                input_file, test_name="demo", test_path=tmp_path / "demo.pkl",
+                program=program, field_sizes={})
+    else:
+        result = runner.process_single_input(
+            input_file, test_name="demo", test_path=tmp_path / "demo.pkl",
+            program=program, field_sizes={})
+        assert result == ("seed_00", None, set())
+    out = capsys.readouterr().out
+    assert "[TRACE_LANES] input=seed_00 relation=public_copy" in out
+    assert "[ENTRY_PRECONDITION_PREFIX]" not in out
+
+
+_INVARIANT_PROGRAM = """
+procedure main($k: i64, $k.shadow: i64, $n: i64, $n.shadow: i64);
+requires {:public_in $n} true;
+requires {:private_in $k} true;
+requires ($n == $n.shadow);
+implementation {:entrypoint} main($k: i64, $k.shadow: i64, $n: i64, $n.shadow: i64) {
+  var $c: i64;
+  var $c.shadow: i64;
+  var $c.pre: i64;
+  var $y: i64;
+entry:
+  $c := $n + 1;
+  $c.shadow := $n.shadow + 1;
+  INVARIANT;
+  $c.pre := $c;
+  $y := $c.pre;
+  return;
+}
+"""
+
+
+@pytest.mark.parametrize("invariant,explored,reason", [
+    # False on the stand-in of a never-assigned snapshot: the run goes on.
+    ("assume {:loop_invariant} ($c.pre == $c);", {"entry"}, None),
+    # False on assigned values: the model has no such run; it ends there.
+    ("assume {:loop_invariant} ($c == 0);", {"entry"}, "verifier_assume"),
+    # Holds: nothing changes.
+    ("assume {:loop_invariant} ($c == $n + 1);", {"entry"}, None),
+])
+def test_a_faithful_execution_checks_the_verifier_assumptions(
+        monkeypatch, tmp_path, capsys, invariant, explored, reason):
+    pytest.importorskip("swoosh_interp")
+    from interpreter import runner
+
+    monkeypatch.setenv("SWOOSH_OUT_DIR", str(tmp_path / "out"))
+    monkeypatch.chdir(tmp_path)
+    program = parse_boogie(_INVARIANT_PROGRAM.replace("INVARIANT;", invariant))
+    faithful = tmp_path / "faithful.input"
+    faithful.write_text(
+        "// @params k:$k k_shadow:$k.shadow n:$n\n// @private\nsize_t k = 3;\n"
+        "// @private\nsize_t k_shadow = 5;\nsize_t n = 2;\n")
+    lane_copy = tmp_path / "copy.input"
+    lane_copy.write_text(
+        "// @params k:$k n:$n\n// @private\nsize_t k = 3;\nsize_t n = 2;\n")
+
+    result = runner.process_single_input(
+        faithful, test_name="demo", test_path=tmp_path / "demo.pkl",
+        program=program, field_sizes={})
+    out = capsys.readouterr().out
+    assert result[2] == explored
+    if reason is None:
+        assert "[ENTRY_PRECONDITION_PREFIX]" not in out
+    else:
+        assert ("[ENTRY_PRECONDITION_PREFIX] input=faithful "
+                f"status=assume_violation pc=3 block='entry' reason={reason}") in out
+    # A lane copy never checks them: it runs to the end, as before.
+    result = runner.process_single_input(
+        lane_copy, test_name="demo", test_path=tmp_path / "demo.pkl",
+        program=program, field_sizes={})
+    out = capsys.readouterr().out
+    assert result[2] == {"entry"}
+    assert "[ENTRY_PRECONDITION_PREFIX]" not in out

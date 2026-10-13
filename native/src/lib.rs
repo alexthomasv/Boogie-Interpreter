@@ -630,7 +630,7 @@ fn execute(
 /// PyO3 AST lowering and removes per-input Environment construction and dict
 /// handoff.
 #[pyfunction]
-#[pyo3(signature = (compiled, native_meta, program_inputs, raw_log_path, extra_data=None, log_read=true, no_trace=false, return_memory_summary=true, quiet=true, max_steps=0, return_scalar_summary=false, return_raw_memory=false, return_block_sequence=true, raw_memory_maps=None, return_coverage=true))]
+#[pyo3(signature = (compiled, native_meta, program_inputs, raw_log_path, extra_data=None, log_read=true, no_trace=false, return_memory_summary=true, quiet=true, max_steps=0, return_scalar_summary=false, return_raw_memory=false, return_block_sequence=true, raw_memory_maps=None, return_coverage=true, check_verifier_assumes=false))]
 fn execute_inputs(
     py: Python<'_>,
     compiled: &Bound<'_, PyAny>,
@@ -648,6 +648,7 @@ fn execute_inputs(
     return_block_sequence: bool,
     raw_memory_maps: Option<Vec<String>>,
     return_coverage: bool,
+    check_verifier_assumes: bool,
 ) -> PyResult<PyObject> {
     let wrapper: PyRef<'_, CompiledProgramWrapper> = compiled.extract()?;
     let program = &wrapper.inner;
@@ -661,6 +662,8 @@ fn execute_inputs(
     vm.no_trace = no_trace;
     vm.record_block_trace = return_block_sequence;
     vm.record_coverage = return_coverage;
+    // Before the inputs are installed, so they are not free variables.
+    vm.set_check_verifier_assumes(check_verifier_assumes);
 
     if !no_trace {
         attach_raw_log(program, &mut vm, &raw_log_path)?;

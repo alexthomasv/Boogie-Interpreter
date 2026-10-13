@@ -244,22 +244,29 @@ def _entry_shadow_parameter_names(program) -> frozenset[str]:
 
 ENTRY_LANE_PRECONDITION = "entry_precondition"
 ENTRY_LANE_PRIVATE_COPY = "private_copy"
+ENTRY_LANE_PUBLIC_COPY = "public_copy"
 ENTRY_LANE_OUTSIDE_PRECONDITION = "outside_precondition"
 ENTRY_LANE_UNRESOLVED = "unresolved"
 ENTRY_LANE_RELATIONS = (
     ENTRY_LANE_PRECONDITION,
     ENTRY_LANE_PRIVATE_COPY,
+    ENTRY_LANE_PUBLIC_COPY,
     ENTRY_LANE_OUTSIDE_PRECONDITION,
     ENTRY_LANE_UNRESOLVED,
 )
 ENTRY_LANE_RELATION_MEANINGS = {
     ENTRY_LANE_PRECONDITION: (
-        "the lanes satisfy the entry precondition: every input outside the "
-        "private_in element ranges is equal across the lanes, and every "
-        "private_in element differs"),
+        "the lanes satisfy the entry precondition with independently drawn "
+        "private lanes: the entry contract names private_in inputs, every "
+        "private_in element differs across the lanes, and every other input "
+        "is equal"),
     ENTRY_LANE_PRIVATE_COPY: (
         "the shadow lane is a copy of the base lane although private_in "
         "elements exist, so the lanes violate the private_in DISTINCT axioms"),
+    ENTRY_LANE_PUBLIC_COPY: (
+        "the entry contract names no private_in input and the shadow lane is "
+        "a copy of the base lane: the lanes satisfy the precondition, but no "
+        "private lane was drawn"),
     ENTRY_LANE_OUTSIDE_PRECONDITION: (
         "the lanes differ outside what the entry precondition admits"),
     ENTRY_LANE_UNRESOLVED: (
@@ -270,6 +277,21 @@ _PRIVATE_IN_KEYS = ("private_in", "private_in.ref")
 SHADOW_SUFFIX = ".shadow"
 
 
+def checks_verifier_assumes(relation: str) -> bool:
+    """Whether an execution with this entry lane relation runs model-faithful.
+
+    An ``entry_precondition`` execution is the evidence for relations
+    between the lanes, so the interpreter evaluates the verifier assumptions
+    it otherwise skips (``{:loop_invariant}``, ``{:hhoudini}``,
+    ``{:external_in}``, ``$isExternal`` and unmodelled quantified assumes):
+    where one is false, either the free variables it constrains are recorded
+    unknown or the run ends there, and the records published are that run's
+    prefix.  Every other execution runs exactly as before.  The runner and
+    the trace index both read this decision from here.
+    """
+    return relation == ENTRY_LANE_PRECONDITION
+
+
 @dataclass(frozen=True)
 class PrivateRegion:
     """One ``private_in`` element range resolved to an entry input.
@@ -278,13 +300,49 @@ class PrivateRegion:
     ``buffer`` (bytes ``[offset, offset + byte_size)`` of the input's single
     buffer).  A shadow lane that differs from the base lane in every byte of
     a buffer range differs in every element of it, whatever the element
-    width, so the input side tracks bytes.
+    width, so the input side tracks bytes.  ``bits`` is a scalar's declared
+    width (``i1``/``bv1`` -> 1, ``i8`` -> 8, ...); ``None`` for an unbounded
+    ``int`` or a buffer.
     """
 
     param: str
     kind: str
     offset: int = 0
     byte_size: int = 0
+    bits: int | None = None
+
+
+def _declared_scalar_bits(type_) -> int | None:
+    """The bit width of a declared scalar type, or ``None`` when unbounded."""
+    name = getattr(type_, "name", None)
+    if type(type_).__name__ == "BitvectorType":
+        width = getattr(type_, "width", None)
+        return int(width) if isinstance(width, int) and width > 0 else None
+    if isinstance(name, str):
+        match = re.fullmatch(r"(?:i|bv)(\d+)", name)
+        if match:
+            return int(match.group(1))
+        if name == "ref":
+            return 64
+        if name == "bool":
+            return 1
+    if type(type_).__name__ == "BooleanType":
+        return 1
+    return None
+
+
+def scalar_in_declared_domain(value: int, bits: int | None) -> bool:
+    """Whether ``value`` is a value of a scalar declared ``bits`` wide.
+
+    A one-bit scalar is ``{0, 1}`` (the verifier types ``i1``/``bv1`` so);
+    a wider one admits its signed or unsigned reading; an unbounded ``int``
+    admits every integer.
+    """
+    if bits is None:
+        return True
+    if bits == 1:
+        return value in (0, 1)
+    return -(1 << (bits - 1)) <= value < (1 << bits)
 
 
 @dataclass(frozen=True)
@@ -378,6 +436,10 @@ def entry_lane_contract(program) -> EntryLaneContract:
     shadow_params = _entry_shadow_parameter_names(program)
     params = frozenset(
         name.removesuffix(SHADOW_SUFFIX) for name in shadow_params)
+    declared_types = {}
+    for parameter in getattr(source, "parameters", ()) or ():
+        for name in getattr(parameter, "names", ()) or ():
+            declared_types[str(name)] = getattr(parameter, "type", None)
     regions: list[PrivateRegion] = []
     unresolved: list[str] = []
     for spec in getattr(source, "specifications", ()) or ():
@@ -393,7 +455,9 @@ def entry_lane_contract(program) -> EntryLaneContract:
                 if base is None or base[1] != 0:
                     unresolved.append(text)
                     continue
-                regions.append(PrivateRegion(base[0], "scalar"))
+                regions.append(PrivateRegion(
+                    base[0], "scalar",
+                    bits=_declared_scalar_bits(declared_types.get(base[0]))))
                 continue
             if len(values) in (4, 5):
                 base = _entry_param_offset(values[2], params)
@@ -452,12 +516,13 @@ def classify_entry_lanes(
 ) -> EntryLaneRelation:
     """Classify a completed ``ProgramInputs`` against the entry lane contract.
 
-    ``entry_precondition`` requires, for every entry parameter with a shadow
-    formal: the two lanes have the same payload shape; every byte outside the
-    parameter's private_in ranges (every value, for a parameter with none)
-    is equal; and every private_in byte (or private scalar) differs.  With no
-    private_in range, identical lanes satisfy the precondition.  A program
-    without shadow formals has no lane relation (``unresolved``).
+    ``entry_precondition`` requires private_in ranges and, for every entry
+    parameter with a shadow formal: the two lanes have the same payload
+    shape; every byte outside the parameter's private_in ranges (every value,
+    for a parameter with none) is equal; and every private_in byte (or
+    private scalar, within its declared width) differs.  With no private_in
+    range, identical lanes are ``public_copy``.  A program without shadow
+    formals has no lane relation (``unresolved``).
     """
     if not contract.shadow_params:
         return EntryLaneRelation(
@@ -493,6 +558,10 @@ def classify_entry_lanes(
             elif base.value == shadow.value:
                 violations.append(
                     f"{base_name}: private_in scalar equal across lanes")
+            elif not _scalar_in_domain(shadow.value, regions[0].bits):
+                violations.append(
+                    f"{base_name}: shadow private_in scalar {shadow.value} is "
+                    f"outside its declared {regions[0].bits}-bit type")
             continue
         if not (
             base_payload[0] == "buffers" and shadow_payload[0] == "buffers"
@@ -543,12 +612,14 @@ def classify_entry_lanes(
     if violations:
         return EntryLaneRelation(
             ENTRY_LANE_OUTSIDE_PRECONDITION, "; ".join(violations))
+    if not contract.private_regions:
+        return EntryLaneRelation(
+            ENTRY_LANE_PUBLIC_COPY,
+            "no private_in input; every input lane is a copy of the base lane")
     return EntryLaneRelation(
         ENTRY_LANE_PRECONDITION,
-        (f"{len(contract.private_regions)} private_in range(s) differ in "
-         "every element; every other input is equal across the lanes")
-        if contract.private_regions
-        else "no private_in input; every input is equal across the lanes")
+        f"{len(contract.private_regions)} private_in range(s) differ in "
+        "every element; every other input is equal across the lanes")
 
 
 def draw_distinct_bytes(base: bytes, private: Iterable[int], rng) -> bytes:
@@ -565,12 +636,31 @@ def draw_distinct_bytes(base: bytes, private: Iterable[int], rng) -> bytes:
     return bytes(shadow)
 
 
-def draw_distinct_scalar(base: int, rng, *, upper: int = 256) -> int:
-    """A private scalar's shadow: drawn from ``[0, upper]``, unequal to base."""
+def draw_distinct_scalar(
+        base: int, rng, *, upper: int = 256, bits: int | None = None) -> int:
+    """A private scalar's shadow, unequal to base, within its declared width.
+
+    Drawn uniformly from ``[0, upper]`` capped at the largest value of a
+    ``bits``-wide type, so a one-bit secret's shadow is the other bit.
+    """
+    if bits is not None:
+        upper = min(upper, (1 << bits) - 1)
+    if upper < 1:
+        raise ValueError(f"no {bits}-bit value range to draw a shadow from")
     while True:
         value = rng.randrange(upper + 1)
         if value != base:
             return value
+
+
+def _scalar_in_domain(value, bits: int | None) -> bool:
+    """``scalar_in_declared_domain`` of a scalar input payload."""
+    try:
+        number = int(value) if isinstance(value, int) else int(
+            str(value).strip(), 0)
+    except (TypeError, ValueError):
+        return False
+    return scalar_in_declared_domain(number, bits)
 
 
 def input_contract_from_requires(proc_decl, input_names=None) -> tuple[set[str], set[str]]:

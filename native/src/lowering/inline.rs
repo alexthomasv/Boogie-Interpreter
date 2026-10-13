@@ -305,7 +305,9 @@ pub fn inline_lower_program<'py>(
                     assume_cond = Some(expr.clone());
                     break;
                 }
-                Stmt::AssumeTrue | Stmt::ReleaseMaps { .. } => continue,
+                Stmt::AssumeTrue | Stmt::VerifierAssume { .. } | Stmt::ReleaseMaps { .. } => {
+                    continue
+                }
                 _ => break,
             }
         }
@@ -1000,7 +1002,10 @@ fn resolve_alloc_in_stmts(stmts: &mut Vec<Stmt>, var_names: &NameTable) {
                         }
                     }
                 }
-                Stmt::AssumeTrue | Stmt::HavocCurrAddr { .. } | Stmt::Havoc { .. } => continue,
+                Stmt::AssumeTrue
+                | Stmt::VerifierAssume { .. }
+                | Stmt::HavocCurrAddr { .. }
+                | Stmt::Havoc { .. } => continue,
                 _ => break,
             }
         }

@@ -313,7 +313,7 @@ pub fn lower_program_full(
                     assume_cond = Some(expr.clone());
                     break;
                 }
-                Stmt::AssumeTrue => continue,
+                Stmt::AssumeTrue | Stmt::VerifierAssume { .. } => continue,
                 _ => break,
             }
         }
@@ -601,10 +601,12 @@ pub(crate) fn expr_contains_is_external(expr: &Expr) -> bool {
     }
 }
 
-/// Rewrite `assume e` to `AssumeTrue` when `e` mentions `$isExternal`.
+/// Rewrite `assume e` to an unevaluated `VerifierAssume` when `e` mentions
+/// `$isExternal`.
 ///
-/// `$isExternal` is a verifier-only hint; concrete execution always skips
-/// such assumes (the VM used to detect them with a per-execution tree walk).
+/// `$isExternal` is a verifier-only hint; concrete execution never enforces
+/// such assumes (the VM used to detect them with a per-execution tree walk),
+/// and cannot evaluate them, so a `check_verifier_assumes` run ends at one.
 /// Normalizing once here keeps the exact skip semantics while removing the
 /// walk from the hot path. Also applied in `load_compiled` so `.swcp`
 /// packages serialized before this pass stay correct.
@@ -614,7 +616,7 @@ pub(crate) fn normalize_is_external_assumes(blocks: &mut [Block]) {
             match stmt {
                 Stmt::Assume { expr } => {
                     if expr_contains_is_external(expr) {
-                        *stmt = Stmt::AssumeTrue;
+                        *stmt = Stmt::VerifierAssume { expr: None };
                     }
                 }
                 Stmt::If {
@@ -632,6 +634,28 @@ pub(crate) fn normalize_is_external_assumes(blocks: &mut [Block]) {
     }
     for block in blocks.iter_mut() {
         normalize_stmts(&mut block.body);
+    }
+}
+
+/// Assume attributes whose condition the verifier relies on but concrete
+/// execution does not enforce (see `Stmt::VerifierAssume`).
+pub(crate) const VERIFIER_ONLY_ASSUME_ATTRIBUTES: [&str; 3] =
+    ["loop_invariant", "hhoudini", "external_in"];
+
+/// Lower a verifier-only assume's condition, or `None` when the VM cannot
+/// evaluate it.  Lowering panics on constructs it does not model (an unknown
+/// function, say); such an assume was never lowered before, so its failure
+/// must not fail the program's lowering: the condition is just unevaluated.
+fn lower_verifier_condition(
+    py: Python<'_>,
+    expr: &Bound<'_, PyAny>,
+    intern: &mut InternTable,
+) -> Option<Expr> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        lower_expr(py, expr, intern)
+    })) {
+        Ok(Ok(lowered)) => Some(lowered),
+        _ => None,
     }
 }
 
@@ -702,11 +726,18 @@ fn lower_stmt(
 
             // These assumptions constrain symbolic verification, while
             // concrete execution supplies ordinary host addresses and loop
-            // states. The executed path itself supplies trace evidence.
-            for attr in ["loop_invariant", "hhoudini", "external_in"].iter() {
+            // states, so the VM does not enforce them.  They lower to
+            // `VerifierAssume` with the condition when it lowers (a
+            // `check_verifier_assumes` run evaluates it), else without one.
+            for attr in VERIFIER_ONLY_ASSUME_ATTRIBUTES.iter() {
                 let has: bool = stmt.call_method1("has_attribute", (*attr,))?.extract()?;
                 if has {
-                    return Ok(Stmt::AssumeTrue);
+                    let lowered = if expr_type == "QuantifiedExpression" {
+                        None
+                    } else {
+                        lower_verifier_condition(py, &expr, intern)
+                    };
+                    return Ok(Stmt::VerifierAssume { expr: lowered });
                 }
             }
 
@@ -1197,9 +1228,9 @@ fn lower_memset_assume(
                     len,
                 })
             } else {
-                // Unknown quantified pattern (e.g. integer encoding binary ops)
-                // Treat as assume true (no-op) until Rust lowering models it.
-                Ok(Stmt::AssumeTrue)
+                // Unknown quantified pattern (e.g. integer encoding binary ops):
+                // not enforced until Rust lowering models it.
+                Ok(Stmt::VerifierAssume { expr: None })
             }
         }
         _ => panic!("Unknown memset quantified expression op: {}", op),
@@ -1278,7 +1309,7 @@ fn lower_memcpy_assume(
                     len,
                 })
             } else {
-                Ok(Stmt::AssumeTrue)
+                Ok(Stmt::VerifierAssume { expr: None })
             }
         }
         _ => panic!("Unknown memcpy quantified expression op: {}", op),

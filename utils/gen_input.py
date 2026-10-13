@@ -981,7 +981,8 @@ def _distinct_secret_twin(ctx, contract, entries, variant):
                 base = int(_scalar_text(entry["value"]))
             except (TypeError, ValueError):
                 return None
-            shadow["value"] = draw_distinct_scalar(base, rng)
+            shadow["value"] = draw_distinct_scalar(
+                base, rng, bits=regions[0].bits)
         elif kinds == {"buffer"} and len(entry.get("buffers") or ()) == 1:
             buffer = entry["buffers"][0]
             base = _buffer_bytes(buffer)

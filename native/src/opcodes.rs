@@ -745,6 +745,18 @@ pub enum Stmt {
     /// appended so existing bincode `.swcp` statement discriminants remain
     /// stable.
     ReleaseMaps { vars: Vec<VarId> },
+    /// An `assume` the verifier relies on but concrete execution does not
+    /// enforce: `{:loop_invariant}`, `{:hhoudini}` and `{:external_in}`
+    /// assumes, `$isExternal` assumes, and quantified assumes no native
+    /// statement models.  `expr` is the lowered condition when the VM can
+    /// evaluate it, `None` otherwise.
+    ///
+    /// By default it is a no-op, exactly as the `AssumeTrue` these lowered to
+    /// before.  A VM run with `check_verifier_assumes` evaluates it
+    /// (`VM::check_verifier_assume`), so that run's records end where it
+    /// leaves the verifier's model.  Appended so existing bincode `.swcp`
+    /// statement discriminants remain stable.
+    VerifierAssume { expr: Option<Expr> },
 }
 
 impl Stmt {

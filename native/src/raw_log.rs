@@ -140,6 +140,13 @@ pub const NO_VAR_ID: u32 = u32::MAX;
 /// `S` or `W`, never wrap or clamp this value.
 pub const UNKNOWN_REASON_BIG_INT: i64 = 1;
 
+/// `U.value`: a verifier assumption the VM does not enforce
+/// (`Stmt::VerifierAssume`) was false in a `check_verifier_assumes` run, and
+/// this variable held the VM's stand-in for a value the model leaves
+/// arbitrary.  The model's value satisfies the assumption and is not
+/// recorded, so the variable is unknown until a later `S` or `W`.
+pub const UNKNOWN_REASON_VERIFIER_ASSUME: i64 = 2;
+
 /// Number of zstd encoder worker threads. Multi-worker encoding within
 /// a SINGLE frame uses worker threads internally but still produces
 /// one frame. Our parallelism comes from emitting multiple frames via

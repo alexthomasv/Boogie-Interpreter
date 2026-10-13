@@ -1613,7 +1613,10 @@ impl<'a> Engine<'a> {
                     }
                 }
             }
-            Stmt::AssumeTrue | Stmt::LoopHeaderSnap { .. } | Stmt::CallIgnored => {}
+            Stmt::AssumeTrue
+            | Stmt::VerifierAssume { .. }
+            | Stmt::LoopHeaderSnap { .. }
+            | Stmt::CallIgnored => {}
             Stmt::ReleaseMaps { vars } => {
                 for var_id in vars {
                     let Some(map_idx) = self.vm.var_to_map.get(var_id).copied() else {

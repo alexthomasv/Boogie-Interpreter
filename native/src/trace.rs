@@ -4,7 +4,9 @@ use crate::raw_log::{
     OP_MEM_CELL_COPY, OP_MEM_CLEAR, OP_MEM_COPY, OP_MEM_COPY_SOURCE, OP_MEM_DECLARE,
     OP_MEM_INITIAL, OP_MEM_UNDETERMINED, OP_MEM_WRITE, OP_PRE_PC, OP_UNKNOWN_WRITE,
 };
-pub use crate::raw_log::{OP_READ, OP_WRITE, UNKNOWN_REASON_BIG_INT};
+pub use crate::raw_log::{
+    OP_READ, OP_WRITE, UNKNOWN_REASON_BIG_INT, UNKNOWN_REASON_VERIFIER_ASSUME,
+};
 
 /// The kind of one memory-cell trace event (raw_log.rs `N`/`M`/`X`/`Y`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

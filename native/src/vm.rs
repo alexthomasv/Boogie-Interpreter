@@ -2,7 +2,10 @@ use crate::builtins;
 use crate::builtins::int::{ZResult, Z};
 use crate::memory_map::MemoryMap;
 use crate::opcodes::*;
-use crate::trace::{MemCellKind, TraceAccumulator, OP_READ, OP_WRITE, UNKNOWN_REASON_BIG_INT};
+use crate::trace::{
+    MemCellKind, TraceAccumulator, OP_READ, OP_WRITE, UNKNOWN_REASON_BIG_INT,
+    UNKNOWN_REASON_VERIFIER_ASSUME,
+};
 use num_bigint::BigInt;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::sync::Arc;
@@ -155,6 +158,26 @@ pub struct VM {
     /// 64-bit-address store, and folding once at the boundary is
     /// congruent (mod 2^64) with the historical per-op wrap for +,-,*.
     pub mem_big_folds: u64,
+    /// Whether this run evaluates each `Stmt::VerifierAssume` and ends where
+    /// it leaves the verifier's model (`check_verifier_assume`).  Off by
+    /// default: such an assume is then a no-op, as it always was.
+    check_verifier_assumes: bool,
+    /// Under `check_verifier_assumes`, per variable: its value is the VM's
+    /// stand-in for a value the model leaves arbitrary, i.e. the variable
+    /// was neither an input nor assigned since entry, or was havocked since
+    /// its last assignment.  Empty otherwise.
+    free: Vec<bool>,
+    /// A free variable whose stand-in a statement has read since it became
+    /// free (so the stand-in has shaped this run).
+    free_read: Vec<bool>,
+    /// A free variable a false verifier assumption constrains: its recorded
+    /// value is unknown (`U`) until its next assignment.
+    constrained: Vec<bool>,
+    /// The first constrained variable a statement read (the run then ends).
+    constrained_read: Option<VarId>,
+    /// Set while a verifier assumption itself is evaluated: its reads are
+    /// neither traced nor counted as the run's reads.
+    evaluating_verifier_assume: bool,
 }
 
 /// Two's-complement fold of an exact integer into the 64-bit address/value
@@ -267,7 +290,159 @@ impl VM {
             scratch_evals: Vec::new(),
             big_trace_skips: 0,
             mem_big_folds: 0,
+            check_verifier_assumes: false,
+            free: Vec::new(),
+            free_read: Vec::new(),
+            constrained: Vec::new(),
+            constrained_read: None,
+            evaluating_verifier_assume: false,
         }
+    }
+
+    /// Evaluate verifier assumptions in this run (`check_verifier_assume`).
+    /// Call before installing inputs, so inputs are known not to be free.
+    pub fn set_check_verifier_assumes(&mut self, enabled: bool) {
+        self.check_verifier_assumes = enabled;
+        let n = if enabled { self.vars.len() } else { 0 };
+        self.free = vec![enabled; n];
+        self.free_read = vec![false; n];
+        self.constrained = vec![false; n];
+        self.constrained_read = None;
+    }
+
+    /// A program write or input install: the variable has a value of the run.
+    #[inline]
+    fn note_assigned(&mut self, vid: usize) {
+        if self.check_verifier_assumes {
+            self.free[vid] = false;
+            self.free_read[vid] = false;
+            self.constrained[vid] = false;
+        }
+    }
+
+    /// A statement read the variable (not an assumption being checked).
+    #[inline]
+    fn note_read(&mut self, vid: usize) {
+        if self.check_verifier_assumes && !self.evaluating_verifier_assume {
+            if self.constrained[vid] {
+                if self.constrained_read.is_none() {
+                    self.constrained_read = Some(vid as VarId);
+                }
+            } else if self.free[vid] {
+                self.free_read[vid] = true;
+            }
+        }
+    }
+
+    /// The status ending a run whose statement read a constrained variable.
+    fn take_constrained_read(&mut self, program: &CompiledProgram) -> Option<ExecutionStatus> {
+        let vid = self.constrained_read.take()?;
+        let name = program
+            .var_names
+            .get(vid as usize)
+            .unwrap_or("?")
+            .to_string();
+        Some(ExecutionStatus::AssumeViolation {
+            pc: self.pc,
+            block: self.block_name(program),
+            reason: "verifier_assume_value",
+            detail: format!(
+                "{} is read while a verifier assumption leaves its value unknown",
+                name
+            ),
+        })
+    }
+
+    /// Evaluate one verifier assumption in a `check_verifier_assumes` run.
+    ///
+    /// The verifier's model admits only states where the assumption holds,
+    /// while the VM does not enforce it.  This run's records so far are
+    /// states of the model.  When the condition holds, nothing changes.
+    /// When it is false:
+    /// * if at least one variable it reads is free, no free variable it reads
+    ///   has been read by the run, and it reads no memory, the model contains
+    ///   this same run with other values for those free variables: each is
+    ///   recorded unknown (`U`, `UNKNOWN_REASON_VERIFIER_ASSUME`) until its
+    ///   next assignment, and a statement that reads one first ends the run
+    ///   (`verifier_assume_value`).  The assumption is taken to be
+    ///   satisfiable by some values of them;
+    /// * otherwise the run has left the model and ends here
+    ///   (`verifier_assume`).  So does an assumption the VM cannot evaluate
+    ///   (`verifier_assume_unevaluated`).
+    fn check_verifier_assume(
+        &mut self,
+        expr: Option<&Expr>,
+        program: &CompiledProgram,
+    ) -> Result<(), ExecutionStatus> {
+        let leave = |vm: &Self, reason: &'static str, detail: String| {
+            Err(ExecutionStatus::AssumeViolation {
+                pc: vm.pc,
+                block: vm.block_name(program),
+                reason,
+                detail,
+            })
+        };
+        let Some(expr) = expr else {
+            return leave(
+                self,
+                "verifier_assume_unevaluated",
+                "a verifier assumption the interpreter cannot evaluate".to_string(),
+            );
+        };
+        let mut vars: Vec<VarId> = Vec::new();
+        let mut reads_memory = false;
+        collect_expr_vars(expr, &mut vars, &mut reads_memory);
+        for &vid in &vars {
+            match self.vars.get(vid as usize) {
+                Some(Value::Map(_)) => reads_memory = true,
+                Some(_) if self.constrained[vid as usize] => {
+                    // Its value is already unknown: the condition cannot be
+                    // evaluated on this run.
+                    let detail = self.describe_assume_expr(expr, program);
+                    return leave(self, "verifier_assume_unevaluated", detail);
+                }
+                _ => {}
+            }
+        }
+        let saved_log_read = self.log_read;
+        self.log_read = false;
+        self.evaluating_verifier_assume = true;
+        let holds = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.eval_bool(expr, program)
+        }));
+        self.evaluating_verifier_assume = false;
+        self.log_read = saved_log_read;
+        let holds = match holds {
+            Ok(holds) => holds,
+            Err(_) => {
+                let detail = self.describe_assume_expr(expr, program);
+                return leave(self, "verifier_assume_unevaluated", detail);
+            }
+        };
+        if holds {
+            return Ok(());
+        }
+        let free: Vec<VarId> = vars
+            .iter()
+            .copied()
+            .filter(|&vid| self.free[vid as usize])
+            .collect();
+        if reads_memory || free.is_empty() || free.iter().any(|&vid| self.free_read[vid as usize]) {
+            let detail = self.describe_assume_expr(expr, program);
+            return leave(self, "verifier_assume", detail);
+        }
+        for vid in free {
+            self.constrained[vid as usize] = true;
+            if !self.no_trace {
+                self.trace.record_unknown_write(
+                    vid,
+                    self.pc,
+                    self.curr_block_id,
+                    UNKNOWN_REASON_VERIFIER_ASSUME,
+                );
+            }
+        }
+        Ok(())
     }
 
     /// Materialize the current block's name. Only used on error paths and at
@@ -650,6 +825,7 @@ impl VM {
             self.trace
                 .record(var_id, value, self.pc, self.curr_block_id, OP_WRITE);
         }
+        self.note_assigned(vid);
         self.vars[vid] = Value::Scalar(value);
     }
 
@@ -673,6 +849,7 @@ impl VM {
                 UNKNOWN_REASON_BIG_INT,
             );
         }
+        self.note_assigned(var_id as usize);
         self.vars[var_id as usize] = Value::Big(value);
     }
 
@@ -684,6 +861,7 @@ impl VM {
     fn get_scalar_mem(&mut self, var_id: VarId) -> i64 {
         if let Value::Big(b) = &self.vars[var_id as usize] {
             let folded = fold_big_to_i64(b);
+            self.note_read(var_id as usize);
             self.mem_big_folds += 1;
             return folded;
         }
@@ -694,6 +872,7 @@ impl VM {
     #[inline]
     pub fn get_scalar(&mut self, var_id: VarId) -> i64 {
         let vid = var_id as usize;
+        self.note_read(vid);
         match &self.vars[vid] {
             Value::Scalar(v) => {
                 let v = *v;
@@ -760,6 +939,12 @@ impl VM {
                     .record(var_id, 0, self.pc, self.curr_block_id, OP_WRITE);
             }
             self.vars[vid] = Value::Scalar(0);
+            // A havocked variable is arbitrary in the model; 0 is the VM's
+            // stand-in for it.
+            if self.check_verifier_assumes {
+                self.note_assigned(vid);
+                self.free[vid] = true;
+            }
         }
     }
 
@@ -861,6 +1046,11 @@ impl VM {
                 if let Err(status) = self.execute_stmt(stmt, program) {
                     return status;
                 }
+                if self.constrained_read.is_some() {
+                    if let Some(status) = self.take_constrained_read(program) {
+                        return status;
+                    }
+                }
                 stmt_pc += 1;
             }
             self.pc = stmt_pc;
@@ -882,6 +1072,11 @@ impl VM {
                         match self.resolve_branch(targets, program) {
                             Ok(next) => block_id = next,
                             Err(status) => return status,
+                        }
+                        if self.constrained_read.is_some() {
+                            if let Some(status) = self.take_constrained_read(program) {
+                                return status;
+                            }
                         }
                     }
                 }
@@ -1034,6 +1229,11 @@ impl VM {
                 }
             }
             Stmt::AssumeTrue => {}
+            Stmt::VerifierAssume { expr } => {
+                if self.check_verifier_assumes {
+                    self.check_verifier_assume(expr.as_ref(), program)?;
+                }
+            }
             Stmt::ReleaseMaps { vars } => {
                 for var_id in vars {
                     let map_idx = self.var_to_map.get(var_id).copied().unwrap_or_else(|| {
@@ -1050,6 +1250,19 @@ impl VM {
                 if !self.no_trace {
                     for &vid in live_vars {
                         match &self.vars[vid as usize] {
+                            // A constrained variable's recorded value stays
+                            // unknown: re-recording the stand-in would revive it.
+                            Value::Scalar(_)
+                                if self.check_verifier_assumes
+                                    && self.constrained[vid as usize] =>
+                            {
+                                self.trace.record_unknown_write(
+                                    vid,
+                                    self.pc,
+                                    self.curr_block_id,
+                                    UNKNOWN_REASON_VERIFIER_ASSUME,
+                                );
+                            }
                             Value::Scalar(val) => {
                                 let val = *val;
                                 self.trace
@@ -1091,6 +1304,7 @@ impl VM {
                     "HavocCurrAddr alloc_size_var not resolved for {}",
                     &self.var_names[*var_id as usize]
                 );
+                self.note_read(*alloc_size_var as usize);
                 let alloc_size = self.get_scalar_silent(*alloc_size_var);
                 let is_shadow = Some(*var_id) == self.curr_addr_shadow_id;
                 let old_addr = if is_shadow {
@@ -1637,6 +1851,11 @@ impl VM {
         match expr {
             Expr::Var(var_id) => {
                 let vid = *var_id as usize;
+                if self.check_verifier_assumes {
+                    if let Value::Scalar(_) | Value::Big(_) = &self.vars[vid] {
+                        self.note_read(vid);
+                    }
+                }
                 match &self.vars[vid] {
                     Value::Scalar(v) => {
                         let v = *v;
@@ -2223,6 +2442,47 @@ pub enum EvalResult {
 /// Fold an exact integer back into an `EvalResult`, preserving the
 /// "Big only when outside i64" invariant maintained by `builtins::int`.
 #[inline]
+/// The variables an expression reads, deduplicated, and whether it reads
+/// memory (a load or store).
+fn collect_expr_vars(expr: &Expr, vars: &mut Vec<VarId>, reads_memory: &mut bool) {
+    match expr {
+        Expr::Var(vid) => {
+            if !vars.contains(vid) {
+                vars.push(*vid);
+            }
+        }
+        Expr::Const(_) | Expr::ConstBig(_) | Expr::Bool(_) | Expr::IsExternal => {}
+        Expr::BinOp { lhs, rhs, .. } => {
+            collect_expr_vars(lhs, vars, reads_memory);
+            collect_expr_vars(rhs, vars, reads_memory);
+        }
+        Expr::Builtin { args, .. } => {
+            for arg in args {
+                collect_expr_vars(arg, vars, reads_memory);
+            }
+        }
+        Expr::Store {
+            map, index, value, ..
+        } => {
+            *reads_memory = true;
+            collect_expr_vars(map, vars, reads_memory);
+            collect_expr_vars(index, vars, reads_memory);
+            collect_expr_vars(value, vars, reads_memory);
+        }
+        Expr::Load { map, index, .. } => {
+            *reads_memory = true;
+            collect_expr_vars(map, vars, reads_memory);
+            collect_expr_vars(index, vars, reads_memory);
+        }
+        Expr::IfThenElse { cond, then_, else_ } => {
+            collect_expr_vars(cond, vars, reads_memory);
+            collect_expr_vars(then_, vars, reads_memory);
+            collect_expr_vars(else_, vars, reads_memory);
+        }
+        Expr::Not(inner) => collect_expr_vars(inner, vars, reads_memory),
+    }
+}
+
 fn z_to_eval(z: Z) -> EvalResult {
     match z {
         Z::S(v) => EvalResult::Scalar(v),
@@ -2268,7 +2528,7 @@ mod tests {
     use crate::raw_log::RawLogWriter;
     use crate::raw_log::{
         NO_VAR_ID, OP_INITIAL_SCALAR, OP_PRE_PC, OP_UNKNOWN_WRITE, RECORD_SIZE,
-        UNKNOWN_REASON_BIG_INT, VERSION,
+        UNKNOWN_REASON_BIG_INT, UNKNOWN_REASON_VERIFIER_ASSUME, VERSION,
     };
     use rustc_hash::FxHashMap;
     use std::fs::File;
@@ -2920,5 +3180,241 @@ mod tests {
             ][..]
         );
         assert_replay_matches_vm(&vm, &replay_memory_records(&records));
+    }
+
+    // ---- verifier assumptions (`Stmt::VerifierAssume`) -------------------
+    //
+    // Variables: 0 `$n` (input), 1 `$i`, 2 `$p.pre`, 3 `$y`, 4 `$q`.
+
+    fn var(id: VarId) -> Box<Expr> {
+        Box::new(Expr::Var(id))
+    }
+
+    fn eq(lhs: Box<Expr>, rhs: Box<Expr>) -> Expr {
+        Expr::BinOp {
+            op: BinOp::Eq,
+            lhs,
+            rhs,
+        }
+    }
+
+    /// pc 10 `$i := $n + 1`, then `body` from pc 11, then return.
+    fn verifier_assume_program(body: Vec<Stmt>) -> CompiledProgram {
+        let mut stmts = vec![Stmt::Assign1 {
+            lhs: 1,
+            rhs: Expr::BinOp {
+                op: BinOp::Add,
+                lhs: var(0),
+                rhs: Box::new(Expr::Const(1)),
+            },
+        }];
+        stmts.extend(body);
+        let mut program = test_program();
+        program.blocks[0].body = stmts;
+        program.var_names = Arc::new(NameTable::from(
+            ["$n", "$i", "$p.pre", "$y", "$q"]
+                .iter()
+                .map(|name| name.to_string())
+                .collect::<Vec<_>>(),
+        ));
+        program.num_vars = 5;
+        program.rebuild_runtime_name_index();
+        program
+    }
+
+    /// Run with `$n = 4` installed as an input; returns status and records.
+    fn run_verifier_assume_program(
+        program: &CompiledProgram,
+        check: bool,
+    ) -> (ExecutionStatus, Vec<RawRecord>) {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "swoosh_vm_verifier_assume_{}_{}.raw.zst",
+            std::process::id(),
+            unique,
+        ));
+        let mut writer = RawLogWriter::create(&path).unwrap();
+        writer
+            .write_header(&program.var_names, &["entry".to_string()])
+            .unwrap();
+        let mut vm = VM::new(program);
+        vm.trace.raw_log = Some(writer);
+        vm.set_check_verifier_assumes(check);
+        vm.set_scalar(0, 4, true);
+        let status = vm.execute_with_limit(program, 100);
+        vm.trace.raw_log.take().unwrap().finish().unwrap();
+        let (_, records) = read_raw_records(&path);
+        let _ = std::fs::remove_file(&path);
+        (status, records)
+    }
+
+    fn reason(status: &ExecutionStatus) -> Option<(&'static str, u32)> {
+        match status {
+            ExecutionStatus::AssumeViolation { reason, pc, .. } => Some((*reason, *pc)),
+            _ => None,
+        }
+    }
+
+    fn verifier_unknowns(records: &[RawRecord]) -> Vec<(u32, u32)> {
+        records
+            .iter()
+            .filter(|record| {
+                record.kind == OP_UNKNOWN_WRITE && record.value == UNKNOWN_REASON_VERIFIER_ASSUME
+            })
+            .map(|record| (record.var_id, record.pc))
+            .collect()
+    }
+
+    #[test]
+    fn unchecked_verifier_assumption_is_a_no_op() {
+        // `assume {:loop_invariant} $p.pre == $i` is false on the stand-in 0.
+        let program = verifier_assume_program(vec![
+            Stmt::VerifierAssume {
+                expr: Some(eq(var(2), var(1))),
+            },
+            Stmt::Assign1 {
+                lhs: 3,
+                rhs: Expr::Var(2),
+            },
+        ]);
+        let (status, records) = run_verifier_assume_program(&program, false);
+        assert!(matches!(status, ExecutionStatus::Completed));
+        assert!(verifier_unknowns(&records).is_empty());
+        // Byte-identical to the `AssumeTrue` it used to lower to.
+        let old = verifier_assume_program(vec![
+            Stmt::AssumeTrue,
+            Stmt::Assign1 {
+                lhs: 3,
+                rhs: Expr::Var(2),
+            },
+        ]);
+        let (_, old_records) = run_verifier_assume_program(&old, false);
+        assert_eq!(records, old_records);
+    }
+
+    #[test]
+    fn a_false_verifier_assumption_on_a_free_variable_makes_it_unknown_until_assigned() {
+        let program = verifier_assume_program(vec![
+            Stmt::VerifierAssume {
+                expr: Some(eq(var(2), var(1))),
+            },
+            Stmt::Assign1 {
+                lhs: 2,
+                rhs: Expr::Var(1),
+            },
+            Stmt::Assign1 {
+                lhs: 3,
+                rhs: Expr::Var(2),
+            },
+        ]);
+        let (status, records) = run_verifier_assume_program(&program, true);
+        assert!(matches!(status, ExecutionStatus::Completed));
+        assert_eq!(verifier_unknowns(&records), vec![(2, 11)]);
+        // The assumption's own reads are not the run's reads.
+        assert!(records
+            .iter()
+            .all(|record| !(record.pc == 11 && record.kind == OP_READ)));
+        // Reassigned at 12, read at 13 with its new value.
+        assert!(records.iter().any(|record| {
+            record.pc == 13 && record.kind == OP_READ && record.var_id == 2 && record.value == 5
+        }));
+    }
+
+    #[test]
+    fn a_true_verifier_assumption_changes_nothing() {
+        let program = verifier_assume_program(vec![Stmt::VerifierAssume {
+            expr: Some(eq(
+                var(1),
+                Box::new(Expr::BinOp {
+                    op: BinOp::Add,
+                    lhs: var(0),
+                    rhs: Box::new(Expr::Const(1)),
+                }),
+            )),
+        }]);
+        let (checked_status, checked) = run_verifier_assume_program(&program, true);
+        let (_, unchecked) = run_verifier_assume_program(&program, false);
+        assert!(matches!(checked_status, ExecutionStatus::Completed));
+        assert_eq!(checked, unchecked);
+    }
+
+    #[test]
+    fn a_false_verifier_assumption_on_assigned_values_ends_the_run() {
+        let program = verifier_assume_program(vec![
+            Stmt::VerifierAssume {
+                expr: Some(eq(var(1), Box::new(Expr::Const(0)))),
+            },
+            Stmt::Assign1 {
+                lhs: 3,
+                rhs: Expr::Const(1),
+            },
+        ]);
+        let (status, records) = run_verifier_assume_program(&program, true);
+        assert_eq!(reason(&status), Some(("verifier_assume", 11)));
+        // Its PRE visit is recorded; nothing after it.
+        assert!(records.iter().any(|r| r.kind == OP_PRE_PC && r.pc == 11));
+        assert!(records.iter().all(|r| r.pc < 12));
+    }
+
+    #[test]
+    fn a_free_variable_the_run_already_read_cannot_be_reconstrained() {
+        let program = verifier_assume_program(vec![
+            Stmt::Assign1 {
+                lhs: 3,
+                rhs: Expr::Var(4),
+            },
+            Stmt::VerifierAssume {
+                expr: Some(eq(var(4), Box::new(Expr::Const(5)))),
+            },
+        ]);
+        let (status, _) = run_verifier_assume_program(&program, true);
+        assert_eq!(reason(&status), Some(("verifier_assume", 12)));
+    }
+
+    #[test]
+    fn reading_a_constrained_variable_ends_the_run() {
+        let program = verifier_assume_program(vec![
+            Stmt::VerifierAssume {
+                expr: Some(eq(var(2), var(1))),
+            },
+            Stmt::Assign1 {
+                lhs: 3,
+                rhs: Expr::Var(2),
+            },
+        ]);
+        let (status, records) = run_verifier_assume_program(&program, true);
+        assert_eq!(reason(&status), Some(("verifier_assume_value", 12)));
+        assert_eq!(verifier_unknowns(&records), vec![(2, 11)]);
+    }
+
+    #[test]
+    fn a_havocked_variable_is_free() {
+        let program = verifier_assume_program(vec![
+            Stmt::Havoc { vars: vec![1] },
+            Stmt::VerifierAssume {
+                expr: Some(eq(var(1), Box::new(Expr::Const(3)))),
+            },
+        ]);
+        let (status, records) = run_verifier_assume_program(&program, true);
+        assert!(matches!(status, ExecutionStatus::Completed));
+        assert_eq!(verifier_unknowns(&records), vec![(1, 12)]);
+    }
+
+    #[test]
+    fn an_unevaluable_verifier_assumption_ends_a_checked_run_only() {
+        let program = verifier_assume_program(vec![
+            Stmt::VerifierAssume { expr: None },
+            Stmt::Assign1 {
+                lhs: 3,
+                rhs: Expr::Const(1),
+            },
+        ]);
+        let (status, _) = run_verifier_assume_program(&program, true);
+        assert_eq!(reason(&status), Some(("verifier_assume_unevaluated", 11)));
+        let (status, _) = run_verifier_assume_program(&program, false);
+        assert!(matches!(status, ExecutionStatus::Completed));
     }
 }
