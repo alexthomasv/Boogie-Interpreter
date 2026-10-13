@@ -203,10 +203,15 @@ def test_a_private_scalar_is_drawn_and_classified_within_its_declared_width():
         }))
 
     assert lanes(0, 1).relation == ENTRY_LANE_PRECONDITION
-    # The verifier types an i1 secret {0, 1}: 137 is no value of it.
+    # The verifier types an i1 secret {0, 1}: 137 is no value of it, in
+    # either lane.
     outside = lanes(0, 137)
     assert outside.relation == ENTRY_LANE_OUTSIDE_PRECONDITION
-    assert "outside its declared 1-bit type" in outside.detail
+    assert "shadow private_in scalar 137 is outside its declared 1-bit type" in (
+        outside.detail)
+    outside = lanes(170, 1)
+    assert outside.relation == ENTRY_LANE_OUTSIDE_PRECONDITION
+    assert "base private_in scalar 170 is outside" in outside.detail
     assert lanes(0, 1, w_shadow=256).relation == ENTRY_LANE_OUTSIDE_PRECONDITION
     assert scalar_in_declared_domain(-1, 8) and not scalar_in_declared_domain(256, 8)
     assert scalar_in_declared_domain(10 ** 30, None)
@@ -526,3 +531,44 @@ def test_a_faithful_execution_checks_the_verifier_assumptions(
     out = capsys.readouterr().out
     assert result[2] == {"entry"}
     assert "[ENTRY_PRECONDITION_PREFIX]" not in out
+
+
+def test_a_one_bit_secret_gets_a_one_bit_twin_or_none(monkeypatch):
+    program = parse_boogie(_FLAG_PROGRAM.replace(
+        "requires {:private_in $w} true;\n", ""))
+    contract = entry_lane_contract(program)
+    context = {
+        "name": "unit",
+        "json_template": [
+            {"var": "$b", "private": True, "_comment": "b - scalar", "value": 0},
+            {"var": "$w", "private": False, "_comment": "w - scalar", "value": 0},
+        ],
+        "params_map": [("b", "$b"), ("w", "$w")],
+        "c_params": {"b": "_Bool", "w": "unsigned char"},
+        "havoc_vars": [],
+        "input_equalities": [],
+        "lane_contract": contract,
+    }
+    monkeypatch.setattr(
+        gen_input, "_load_template_context", lambda *_a, **_k: context)
+
+    seeds = gen_input.generate_seed_inputs(Path("unit_pkg"), program=program)
+
+    twins = {name: complete_declared_shadow_inputs(
+                 program, parse_input_text(text))
+             for name, text in seeds.items() if "distinct_secret" in name}
+    assert twins  # zeros/ones/boundaries give in-width base values
+    for twin in twins.values():
+        base = twin.variables["$b"].value
+        assert base in (0, 1)
+        assert twin.variables["$b.shadow"].value == 1 - base
+        assert classify_entry_lanes(
+            contract, twin).relation == ENTRY_LANE_PRECONDITION
+    # A seed variant whose base value is no one-bit value gets no twin.
+    copies = {name: complete_declared_shadow_inputs(
+                  program, parse_input_text(text))
+              for name, text in seeds.items() if "distinct_secret" not in name}
+    in_width = {name.split("_")[2].removesuffix(".input")
+                for name, inputs in copies.items()
+                if inputs.variables["$b"].value in (0, 1)}
+    assert {name.split("_")[2] for name in twins} == in_width

@@ -31,6 +31,7 @@ from interpreter.utils.inputs import (
     draw_distinct_bytes,
     draw_distinct_scalar,
     entry_lane_contract,
+    scalar_in_declared_domain,
     input_contract_from_requires, input_equalities_from_requires,
     preprocess_external_inputs,
     process_field_stmt, process_array_stmt,
@@ -956,7 +957,8 @@ def _distinct_secret_twin(ctx, contract, entries, variant):
     input is left for the pipeline to complete as a copy of the base lane.
     Returns None when the target has no private_in input, or when one cannot
     be drawn exactly (an unresolved range, a struct or multi-buffer input, a
-    range past the input, or an input equality naming a private input).
+    range past the input, an input equality naming a private input, or a
+    private scalar whose base value lies outside its declared width).
     The rendered twin is parsed back and must classify as
     ``entry_precondition``.
     """
@@ -980,6 +982,10 @@ def _distinct_secret_twin(ctx, contract, entries, variant):
             try:
                 base = int(_scalar_text(entry["value"]))
             except (TypeError, ValueError):
+                return None
+            if not scalar_in_declared_domain(base, regions[0].bits):
+                # The seed's base lane is no value of the declared type, so
+                # no shadow drawn for it satisfies the precondition.
                 return None
             shadow["value"] = draw_distinct_scalar(
                 base, rng, bits=regions[0].bits)

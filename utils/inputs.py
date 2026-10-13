@@ -558,10 +558,14 @@ def classify_entry_lanes(
             elif base.value == shadow.value:
                 violations.append(
                     f"{base_name}: private_in scalar equal across lanes")
-            elif not _scalar_in_domain(shadow.value, regions[0].bits):
-                violations.append(
-                    f"{base_name}: shadow private_in scalar {shadow.value} is "
-                    f"outside its declared {regions[0].bits}-bit type")
+            else:
+                for lane, value in (("base", base.value),
+                                    ("shadow", shadow.value)):
+                    if not _scalar_in_domain(value, regions[0].bits):
+                        violations.append(
+                            f"{base_name}: {lane} private_in scalar {value} "
+                            f"is outside its declared {regions[0].bits}-bit "
+                            "type")
             continue
         if not (
             base_payload[0] == "buffers" and shadow_payload[0] == "buffers"
