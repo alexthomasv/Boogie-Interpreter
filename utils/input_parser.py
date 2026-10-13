@@ -132,8 +132,11 @@ def parse_input_file(path, field_sizes=None):
     Returns:
         ProgramInputs object
     """
-    path = Path(path)
-    text = path.read_text()
+    return parse_input_text(Path(path).read_text(), field_sizes=field_sizes)
+
+
+def parse_input_text(text, field_sizes=None):
+    """Parse the text of one .input file (see :func:`parse_input_file`)."""
     lines = text.split('\n')
 
     # Extract @params mapping

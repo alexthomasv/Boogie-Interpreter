@@ -997,6 +997,40 @@ class InputStepLimit:
     input_name: str
     max_steps: int
 
+def _run_entry_precondition_execution(
+        program, program_inputs, input_name, *, debug_logger, **kwargs):
+    """Run an execution whose lanes satisfy the entry precondition.
+
+    Returns the explored blocks.  When the execution reaches an assertion
+    that fails, or an assumption other than the entry ``requires`` that does
+    not hold (for example where its lanes would branch differently), the
+    composed program ends there: the steps recorded before that statement
+    are steps of an execution from a precondition state, so they are kept as
+    this input's trace and the blocks explored so far are returned.  Every
+    other outcome is reported exactly as :func:`run_native` reports it.
+    """
+    result = run_native(
+        program, program_inputs, input_name,
+        debug_logger=debug_logger, return_status=True, **kwargs)
+    native = NativeResult.from_dict(result)
+    if not (
+        native.status == "assert_violation"
+        or (native.status == "assume_violation"
+            and native.invalid_reason != "requires")
+    ):
+        return _finish_native_result(result, return_status=False)
+    explored = result["explored_blocks"]
+    print(f"[LANE_DIVERGENCE] input={input_name} status={native.status} "
+          f"pc={native.violation_pc} block={native.violation_block!r} "
+          f"reason={native.invalid_reason or 'assert'} "
+          f"explored_blocks={len(explored)}")
+    (debug_logger or DebugLogger.disabled()).event(
+        "exec", "input_lane_divergence", status=native.status,
+        pc=native.violation_pc, block=native.violation_block,
+        reason=native.invalid_reason)
+    return explored
+
+
 def process_single_input(input_file, test_name, test_path, *,
                          no_read_trace=False,
                          no_trace=False,
@@ -1022,11 +1056,32 @@ def process_single_input(input_file, test_name, test_path, *,
 
         print(f"Processing input file: {input_file}")
         from interpreter.utils.input_parser import parse_input_file, get_bpl_field_sizes
-        from interpreter.utils.inputs import complete_declared_shadow_inputs
+        from interpreter.utils.inputs import (
+            ENTRY_LANE_PRECONDITION,
+            classify_entry_lanes,
+            complete_declared_shadow_inputs,
+            entry_lane_contract,
+        )
         if field_sizes is None:
             field_sizes = get_bpl_field_sizes(test_path.parent, program=program)
         program_inputs = parse_input_file(input_file, field_sizes=field_sizes)
         program_inputs = complete_declared_shadow_inputs(program, program_inputs)
+        lanes = classify_entry_lanes(entry_lane_contract(program), program_inputs)
+        print(f"[TRACE_LANES] input={input_name} relation={lanes.relation}")
+        debug.event("exec", "input_lanes", relation=lanes.relation,
+                    detail=lanes.detail)
+        # An execution whose lanes satisfy the entry precondition may reach a
+        # statement where the lanes part (a branch or address assertion
+        # relating them, or a lane-relating assume): the self-composed program
+        # stops there.  Every step recorded before that statement is a step of
+        # an execution from a precondition state, so the recorded prefix is
+        # published with its explored blocks.  A diagnostic (instrumented) run
+        # keeps its own assertion semantics.
+        keep_divergent_prefix = (
+            lanes.relation == ENTRY_LANE_PRECONDITION
+            and not (_INJECTED_ASSERTS or _INJECT_ASSERT_SPECS
+                     or _INJECT_ASSERT_AST_SPECS or _PROBE_BLOCK_SPECS)
+        )
 
         trace_dir = (
             trace_output_plan.trace_dir
@@ -1054,16 +1109,28 @@ def process_single_input(input_file, test_name, test_path, *,
                 p.unlink()
 
         try:
-            explored = run_native(
-                program, program_inputs, input_name,
-                raw_log_path=raw_log_path,
-                log_read=not no_read_trace,
-                no_trace=no_trace,
-                max_steps=max_steps,
-                compiled=compiled if prepared is None else None,
-                debug_logger=debug,
-                prepared=prepared,
-            )
+            if keep_divergent_prefix:
+                explored = _run_entry_precondition_execution(
+                    program, program_inputs, input_name,
+                    raw_log_path=raw_log_path,
+                    log_read=not no_read_trace,
+                    no_trace=no_trace,
+                    max_steps=max_steps,
+                    compiled=compiled if prepared is None else None,
+                    debug_logger=debug,
+                    prepared=prepared,
+                )
+            else:
+                explored = run_native(
+                    program, program_inputs, input_name,
+                    raw_log_path=raw_log_path,
+                    log_read=not no_read_trace,
+                    no_trace=no_trace,
+                    max_steps=max_steps,
+                    compiled=compiled if prepared is None else None,
+                    debug_logger=debug,
+                    prepared=prepared,
+                )
         except TimeoutError as exc:
             # A semantic step bound is an inconclusive diagnostic execution,
             # never a non-falsifying observation.  Keep the marker typed so

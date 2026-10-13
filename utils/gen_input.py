@@ -2,6 +2,12 @@
 
 Primary source: the C harness file (has param names, types, struct fields, buffer sizes).
 Fallback: BPL annotations ({:array}, {:field}) when no C source is found.
+
+Each deterministic seed has a lane-copy form (only base lanes are written; the
+trace pipeline completes every shadow lane as a copy) and, when the entry
+contract's ``private_in`` ranges all resolve to entry inputs, a distinct-secret
+twin with the same base lane whose shadow lane takes independently drawn
+private_in bytes (``interpreter.utils.inputs`` owns that relation).
 """
 
 import copy
@@ -17,6 +23,14 @@ from interpreter.parser.declaration import (
 )
 from interpreter.parser.statement import CallStatement
 from interpreter.utils.inputs import (
+    ENTRY_LANE_PRECONDITION,
+    SHADOW_SUFFIX,
+    _buffer_bytes,
+    classify_entry_lanes,
+    complete_shadow_lanes,
+    draw_distinct_bytes,
+    draw_distinct_scalar,
+    entry_lane_contract,
     input_contract_from_requires, input_equalities_from_requires,
     preprocess_external_inputs,
     process_field_stmt, process_array_stmt,
@@ -649,6 +663,7 @@ def _load_template_context(pkg_path, *, program=None, source_root=None):
             proc_decl if proc_decl is not None else impl_decl,
             bpl_param_names,
         ),
+        "lane_contract": entry_lane_contract(program),
     }
 
 
@@ -899,13 +914,119 @@ def generate_seed_inputs(pkg_path, *, program=None, source_root=None):
         ("seed_04_random.input", "random"),
     ]
     out = {}
-    for filename, variant in variants:
+    twins = {}
+    contract = ctx.get("lane_contract")
+    for index, (filename, variant) in enumerate(variants):
         entries = copy.deepcopy(base_entries)
         _apply_seed_variant(entries, variant)
         _apply_input_equalities(entries, ctx["input_equalities"])
         out[filename] = _render_c_input(
             ctx["name"], entries, ctx["params_map"], ctx["c_params"])
+        twin = _distinct_secret_twin(ctx, contract, entries, variant)
+        if twin is not None:
+            twin_name = (
+                f"seed_{len(variants) + index:02d}_{variant}"
+                f"{DISTINCT_SECRET_SEED_SUFFIX}.input")
+            twins[twin_name] = twin
+    # Lane-copy seeds stay: each lane of a lane-copy execution is a genuine
+    # single-key run, and an input the program accepts only with matching
+    # private lanes (a MAC check, say) reaches its success path only there.
+    out.update(twins)
     return out
+
+
+# A distinct-secret twin's filename: ``seed_<NN>_<variant>`` + this suffix,
+# numbered after the lane-copy seeds so their execution order is unchanged.
+DISTINCT_SECRET_SEED_SUFFIX = "_distinct_secret"
+
+
+def _distinct_secret_rng(variant, param):
+    digest = hashlib.sha256(
+        f"distinct-secret:{variant}:{param}".encode()).hexdigest()
+    return random.Random(int(digest[:16], 16))
+
+
+def _distinct_secret_twin(ctx, contract, entries, variant):
+    """Render ``entries`` with an explicit, independently drawn private lane.
+
+    The base lane is ``entries`` unchanged.  For every entry input that a
+    ``private_in`` range names, an explicit ``.shadow`` entry is added whose
+    private_in bytes (or private scalar) are drawn from a deterministic seed
+    and each differ from the base lane; every other byte and every other
+    input is left for the pipeline to complete as a copy of the base lane.
+    Returns None when the target has no private_in input, or when one cannot
+    be drawn exactly (an unresolved range, a struct or multi-buffer input, a
+    range past the input, or an input equality naming a private input).
+    The rendered twin is parsed back and must classify as
+    ``entry_precondition``.
+    """
+    if contract is None or not contract.private_regions or not contract.resolved:
+        return None
+    equal_params = {
+        name for pair in ctx.get("input_equalities") or () for name in pair}
+    by_name = {str(entry.get("var")): entry for entry in entries}
+    shadows = {}
+    for param in contract.private_params:
+        entry = by_name.get(param)
+        if entry is None or param in equal_params:
+            return None
+        regions = contract.regions_for(param)
+        rng = _distinct_secret_rng(variant, param)
+        shadow = copy.deepcopy(entry)
+        shadow["var"] = f"{param}{SHADOW_SUFFIX}"
+        shadow["private"] = True
+        kinds = {region.kind for region in regions}
+        if kinds == {"scalar"} and len(regions) == 1 and "value" in entry:
+            try:
+                base = int(_scalar_text(entry["value"]))
+            except (TypeError, ValueError):
+                return None
+            shadow["value"] = draw_distinct_scalar(base, rng)
+        elif kinds == {"buffer"} and len(entry.get("buffers") or ()) == 1:
+            buffer = entry["buffers"][0]
+            base = _buffer_bytes(buffer)
+            if base is None:
+                return None
+            private = set()
+            for region in regions:
+                end = region.offset + region.byte_size
+                if end > len(base):
+                    return None
+                private.update(range(region.offset, end))
+            data = draw_distinct_bytes(base, private, rng)
+            shadow["buffers"] = [{"contents": "0x" + data.hex(), "size": len(data)}]
+        else:
+            return None
+        shadow["_comment"] = (
+            f"{entry.get('_comment') or param} - shadow lane: each private_in "
+            "byte drawn independently, unequal to the base lane")
+        shadows[param] = shadow
+
+    twin_entries = []
+    params_map = list(ctx["params_map"])
+    c_params = dict(ctx["c_params"])
+    for index, entry in enumerate(entries):
+        twin_entries.append(entry)
+        param = str(entry.get("var"))
+        if param not in shadows:
+            continue
+        twin_entries.append(shadows[param])
+        c_name = _lookup_c_name(params_map, param, index)
+        shadow_c_name = f"{c_name}_shadow"
+        params_map.append((shadow_c_name, f"{param}{SHADOW_SUFFIX}"))
+        if c_name in c_params:
+            c_params[shadow_c_name] = c_params[c_name]
+    text = _render_c_input(ctx["name"], twin_entries, params_map, c_params)
+
+    from interpreter.utils.input_parser import parse_input_text
+
+    parsed = complete_shadow_lanes(contract.shadow_params, parse_input_text(text))
+    relation = classify_entry_lanes(contract, parsed)
+    if relation.relation != ENTRY_LANE_PRECONDITION:
+        raise ValueError(
+            f"distinct-secret seed for variant {variant!r} does not satisfy "
+            f"the entry precondition: {relation.detail}")
+    return text
 
 
 def generate_c_template(pkg_path):
