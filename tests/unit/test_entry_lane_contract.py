@@ -24,6 +24,8 @@ from interpreter.utils.inputs import (
     ENTRY_LANE_PRIVATE_COPY,
     ENTRY_LANE_PUBLIC_COPY,
     ENTRY_LANE_RELATIONS,
+    ENTRY_LANE_RELATION_MEANINGS,
+    ENTRY_LANE_SINGLE,
     ENTRY_LANE_UNRESOLVED,
     Input,
     PrivateRegion,
@@ -572,3 +574,30 @@ def test_a_one_bit_secret_gets_a_one_bit_twin_or_none(monkeypatch):
                 for name, inputs in copies.items()
                 if inputs.variables["$b"].value in (0, 1)}
     assert {name.split("_")[2] for name in twins} == in_width
+
+
+def test_a_program_without_shadow_formals_is_one_execution():
+    # Generality (2026-10-13): a program that is not a self-composed product has
+    # no lanes; its executions classify single_execution (fix10: unresolved),
+    # which is never model-faithful, exactly as before.
+    program = parse_boogie("""
+procedure main($x: i64, $y: i64);
+requires {:public_in $x} true;
+implementation {:entrypoint} main($x: i64, $y: i64) {
+entry:
+  return;
+}
+""")
+    contract = entry_lane_contract(program)
+
+    assert not contract.self_composed
+    relation = classify_entry_lanes(contract, ProgramInputs({
+        "$x": Input(name="$x", private=False, value=3),
+        "$y": Input(name="$y", private=False, value=4)}))
+    assert relation.relation == ENTRY_LANE_SINGLE
+    assert relation.detail == "the entrypoint declares no shadow formal"
+    assert not checks_verifier_assumes(relation.relation)
+    assert ENTRY_LANE_SINGLE in ENTRY_LANE_RELATIONS
+    assert set(ENTRY_LANE_RELATION_MEANINGS) == set(ENTRY_LANE_RELATIONS)
+    product = entry_lane_contract(parse_boogie(_KEY_PROGRAM))
+    assert product.self_composed

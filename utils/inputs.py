@@ -247,12 +247,17 @@ ENTRY_LANE_PRIVATE_COPY = "private_copy"
 ENTRY_LANE_PUBLIC_COPY = "public_copy"
 ENTRY_LANE_OUTSIDE_PRECONDITION = "outside_precondition"
 ENTRY_LANE_UNRESOLVED = "unresolved"
+#: The program is not a self-composed product (its entrypoint declares no
+#: ``.shadow`` formal): an execution is one run of it and has no second lane,
+#: so no relation between lanes applies to it.
+ENTRY_LANE_SINGLE = "single_execution"
 ENTRY_LANE_RELATIONS = (
     ENTRY_LANE_PRECONDITION,
     ENTRY_LANE_PRIVATE_COPY,
     ENTRY_LANE_PUBLIC_COPY,
     ENTRY_LANE_OUTSIDE_PRECONDITION,
     ENTRY_LANE_UNRESOLVED,
+    ENTRY_LANE_SINGLE,
 )
 ENTRY_LANE_RELATION_MEANINGS = {
     ENTRY_LANE_PRECONDITION: (
@@ -272,6 +277,10 @@ ENTRY_LANE_RELATION_MEANINGS = {
     ENTRY_LANE_UNRESOLVED: (
         "a private_in element range names no entry input, so the relation "
         "of differing lanes to the precondition is not determined"),
+    ENTRY_LANE_SINGLE: (
+        "the entrypoint declares no .shadow formal: the program is not a "
+        "self-composed product, the execution is one run of the program, and "
+        "no relation between lanes applies to it"),
 }
 _PRIVATE_IN_KEYS = ("private_in", "private_in.ref")
 SHADOW_SUFFIX = ".shadow"
@@ -347,7 +356,12 @@ def scalar_in_declared_domain(value: int, bits: int | None) -> bool:
 
 @dataclass(frozen=True)
 class EntryLaneContract:
-    """The entry ``private_in`` element ranges of one cross-product program."""
+    """The entry ``private_in`` element ranges of one cross-product program.
+
+    A program whose entrypoint declares no ``.shadow`` formal is not a
+    self-composed product (``self_composed`` false): it has no lanes, and
+    every execution of it classifies ``single_execution``.
+    """
 
     shadow_params: frozenset[str]
     private_regions: tuple[PrivateRegion, ...]
@@ -356,6 +370,11 @@ class EntryLaneContract:
     @property
     def resolved(self) -> bool:
         return not self.unresolved
+
+    @property
+    def self_composed(self) -> bool:
+        """Whether the entrypoint declares a ``.shadow`` formal (two lanes)."""
+        return bool(self.shadow_params)
 
     def regions_for(self, param: str) -> tuple[PrivateRegion, ...]:
         return tuple(
@@ -368,7 +387,8 @@ class EntryLaneContract:
 
 @dataclass(frozen=True)
 class EntryLaneRelation:
-    """How one execution's entry inputs relate its two lanes."""
+    """How one execution's entry inputs relate its two lanes (``single_execution``:
+    the program has one lane)."""
 
     relation: str
     detail: str
@@ -522,11 +542,11 @@ def classify_entry_lanes(
     for a parameter with none) is equal; and every private_in byte (or
     private scalar, within its declared width) differs.  With no private_in
     range, identical lanes are ``public_copy``.  A program without shadow
-    formals has no lane relation (``unresolved``).
+    formals is one execution with no lanes (``single_execution``).
     """
-    if not contract.shadow_params:
+    if not contract.self_composed:
         return EntryLaneRelation(
-            ENTRY_LANE_UNRESOLVED, "the entrypoint declares no shadow formal")
+            ENTRY_LANE_SINGLE, "the entrypoint declares no shadow formal")
     if type(program_inputs) is not ProgramInputs:
         raise TypeError("lane classification requires ProgramInputs")
     variables = program_inputs.variables
