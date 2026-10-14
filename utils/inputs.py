@@ -261,10 +261,11 @@ ENTRY_LANE_RELATIONS = (
 )
 ENTRY_LANE_RELATION_MEANINGS = {
     ENTRY_LANE_PRECONDITION: (
-        "the lanes satisfy the entry precondition with independently drawn "
-        "private lanes: the entry contract names private_in inputs, every "
-        "private_in element differs across the lanes, and every other input "
-        "is equal"),
+        "the lanes satisfy the entry precondition: the entry contract names "
+        "private_in elements and, over the entry formals that have a .shadow "
+        "formal, every private_in element (a byte of a buffer, or a scalar "
+        "within its declared width) differs across the lanes and every other "
+        "value is equal"),
     ENTRY_LANE_PRIVATE_COPY: (
         "the shadow lane is a copy of the base lane although private_in "
         "elements exist, so the lanes violate the private_in DISTINCT axioms"),
