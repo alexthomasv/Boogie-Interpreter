@@ -293,10 +293,10 @@ pub struct VM {
     /// Audit: per memory map index, the cells folded accesses reached, each
     /// with the exact addresses that reached it.
     fold_cells: FxHashMap<(usize, i64), FxHashSet<String>>,
-    /// Audit: memory cells reached by an access without a fold (single cells).
-    plain_cells: FxHashSet<(usize, i64)>,
-    /// Audit: memory ranges reached without a fold (map, low, high exclusive).
-    plain_ranges: Vec<(usize, i128, i128)>,
+    /// Audit: memory cells the run wrote (single cells).
+    written_cells: FxHashSet<(usize, i64)>,
+    /// Audit: memory ranges the run wrote (map, low, high exclusive).
+    written_ranges: Vec<(usize, i128, i128)>,
     /// Executed effect calls (`EFFECT_CALL_KINDS` order).
     pub effect_calls: [u64; 4],
     /// Audit: per variable since execution start: 0 untouched, 1 its entry
@@ -428,8 +428,8 @@ impl VM {
             mem_folds_truncated: false,
             mem_fold_cap: MEM_FOLD_LOG_CAP,
             fold_cells: FxHashMap::default(),
-            plain_cells: FxHashSet::default(),
-            plain_ranges: Vec::new(),
+            written_cells: FxHashSet::default(),
+            written_ranges: Vec::new(),
             effect_calls: [0; 4],
             entry_touch: Vec::new(),
             entry_reads: Vec::new(),
@@ -454,8 +454,8 @@ impl VM {
         self.mem_folds.clear();
         self.mem_folds_truncated = false;
         self.fold_cells.clear();
-        self.plain_cells.clear();
-        self.plain_ranges.clear();
+        self.written_cells.clear();
+        self.written_ranges.clear();
     }
 
     /// Audit: a write or havoc of the variable since execution start.
@@ -519,51 +519,50 @@ impl VM {
         });
     }
 
-    /// Audit: `count` cells of `map` from `start` reached without a fold.
+    /// Audit: the run wrote `count` cells of `map` from `start`.
     #[inline]
-    fn audit_plain_cells(&mut self, map: usize, start: i64, count: i64) {
+    fn audit_written_cells(&mut self, map: usize, start: i64, count: i64) {
         if !self.audit || count <= 0 {
             return;
         }
         if count <= 8 {
             for offset in 0..count {
                 let cell = self.memory_maps[map].cell_address(start.wrapping_add(offset));
-                self.plain_cells.insert((map, cell));
+                self.written_cells.insert((map, cell));
             }
         } else {
-            self.audit_plain_range(map, start as i128, start as i128 + count as i128);
+            self.written_ranges
+                .push((map, start as i128, start as i128 + count as i128));
         }
     }
 
-    /// Audit: every cell of `map` in `[low, high)` may be reached without a
-    /// fold (a range copy, fill or merge).
-    #[inline]
-    fn audit_plain_range(&mut self, map: usize, low: i128, high: i128) {
-        if self.audit && low < high {
-            self.plain_ranges.push((map, low, high));
-        }
-    }
-
-    /// Audit: the cells folded accesses reached that are also reached
-    /// another way -- without a fold, or by a fold from another exact
-    /// address -- as (map name, cell, exact addresses).
+    /// Audit: the cells folded reads reached that the run also wrote, as
+    /// (map name, cell, the exact addresses that reached it).
+    ///
+    /// A fold renames model cells: the model reads the cell at the exact
+    /// address, the interpreter the cell at that address mod 2^64, which
+    /// other accesses (another exact address, the folded address itself)
+    /// may also reach.  While the run writes no such cell, every model cell
+    /// it stands for keeps one value -- the interpreter's -- for the whole
+    /// run, so the model state that gives each of them that value reproduces
+    /// the run.  A cell the run writes is a conflict.  (Whole-map copies,
+    /// clears and the preserve halves of memset/memcpy move every cell alike
+    /// and keep the renaming.)
     pub fn fold_conflicts(&self) -> Vec<(String, i64, Vec<String>)> {
         let mut out = Vec::new();
         let mut cells: Vec<_> = self.fold_cells.iter().collect();
         cells.sort_by_key(|((map, cell), _)| (*map, *cell));
         for ((map, cell), exacts) in cells {
             let at = *cell as i128;
-            let plain = self.plain_cells.contains(&(*map, *cell))
+            let written = self.written_cells.contains(&(*map, *cell))
                 || self
-                    .plain_ranges
+                    .written_ranges
                     .iter()
                     .any(|(m, low, high)| *m == *map && at >= *low && at < *high);
-            if plain || exacts.len() > 1 {
+            if written {
                 let mut exacts: Vec<String> = exacts.iter().cloned().collect();
                 exacts.sort();
-                if plain {
-                    exacts.push("unfolded".to_string());
-                }
+                exacts.push("written".to_string());
                 out.push((self.memory_maps[*map].name.clone(), *cell, exacts));
             }
         }
@@ -1742,6 +1741,8 @@ impl VM {
                         self.memory_maps[m0s_idx].set(buf_ptr_shadow + i as i64, data[i] as i64);
                     }
                     let n = data.len() as i64;
+                    self.audit_written_cells(m0_idx, buf_ptr, n);
+                    self.audit_written_cells(m0s_idx, buf_ptr_shadow, n);
                     self.trace_mem_element_writes(m0_idx, buf_ptr, n, true, |i| {
                         data[i as usize] as i64
                     });
@@ -1819,7 +1820,7 @@ impl VM {
                 let folds = self.mem_big_folds;
                 let val_val = self.get_scalar_mem(*val, FoldCtx::write_value(map_idx));
                 let exact = self.mem_big_folds == folds;
-                self.audit_plain_cells(map_idx, dst_val, len_val);
+                self.audit_written_cells(map_idx, dst_val, len_val);
                 self.memory_maps[map_idx].fill_range(dst_val, len_val, val_val);
                 self.trace_mem_element_writes(map_idx, dst_val, len_val, exact, |_| val_val);
             }
@@ -1827,9 +1828,11 @@ impl VM {
                 let src_idx = self.get_map_idx(*m_src);
                 let dst_idx = self.get_map_idx(*m_ret);
                 let dst_val = self.get_scalar_mem(*dst, FoldCtx::bound(dst_idx));
+                // The preserve halves copy every cell outside the written
+                // region from the source map, as the model's quantifiers do
+                // for every exact address outside it: a fold's renaming of
+                // cells is carried along (not a write of a renamed cell).
                 if src_idx != dst_idx {
-                    self.audit_plain_range(dst_idx, i64::MIN as i128, dst_val as i128);
-                    self.audit_plain_range(src_idx, i64::MIN as i128, dst_val as i128);
                     let changed = self.initialized_cells_where(src_idx, |a| a < dst_val);
                     let (dst_map, src_map) = two_maps(&mut self.memory_maps, dst_idx, src_idx);
                     dst_map.merge_below(src_map, dst_val);
@@ -1847,9 +1850,8 @@ impl VM {
                 let dst_val = self.get_scalar_mem(*dst, FoldCtx::bound(dst_idx));
                 let len_val = self.get_scalar_mem(*len, FoldCtx::length());
                 let boundary = dst_val + len_val;
+                // See the `< dst` half: the copy carries a fold's renaming.
                 if src_idx != dst_idx {
-                    self.audit_plain_range(dst_idx, boundary as i128, i64::MAX as i128 + 1);
-                    self.audit_plain_range(src_idx, boundary as i128, i64::MAX as i128 + 1);
                     let changed = self.initialized_cells_where(src_idx, |a| a >= boundary);
                     let (dst_map, src_map) = two_maps(&mut self.memory_maps, dst_idx, src_idx);
                     dst_map.merge_from(src_map, boundary);
@@ -1868,8 +1870,7 @@ impl VM {
                 let dst_val = self.get_scalar_mem(*dst, FoldCtx::write_address(dst_idx));
                 let src_val = self.get_scalar_mem(*src, FoldCtx::copy_source(src_idx));
                 let len_val = self.get_scalar_mem(*len, FoldCtx::length());
-                self.audit_plain_cells(dst_idx, dst_val, len_val);
-                self.audit_plain_cells(src_idx, src_val, len_val);
+                self.audit_written_cells(dst_idx, dst_val, len_val);
                 if src_idx == dst_idx {
                     self.memory_maps[dst_idx].move_range_all_init(src_val, dst_val, len_val);
                 } else {
@@ -1882,9 +1883,11 @@ impl VM {
                 let src_idx = self.get_map_idx(*m_src);
                 let dst_idx = self.get_map_idx(*m_ret);
                 let dst_val = self.get_scalar_mem(*dst, FoldCtx::bound(dst_idx));
+                // The preserve halves copy every cell outside the written
+                // region from the source map, as the model's quantifiers do
+                // for every exact address outside it: a fold's renaming of
+                // cells is carried along (not a write of a renamed cell).
                 if src_idx != dst_idx {
-                    self.audit_plain_range(dst_idx, i64::MIN as i128, dst_val as i128);
-                    self.audit_plain_range(src_idx, i64::MIN as i128, dst_val as i128);
                     let changed = self.initialized_cells_where(src_idx, |a| a < dst_val);
                     let (dst_map, src_map) = two_maps(&mut self.memory_maps, dst_idx, src_idx);
                     dst_map.merge_below(src_map, dst_val);
@@ -1902,9 +1905,8 @@ impl VM {
                 let dst_val = self.get_scalar_mem(*dst, FoldCtx::bound(dst_idx));
                 let len_val = self.get_scalar_mem(*len, FoldCtx::length());
                 let boundary = dst_val + len_val;
+                // See the `< dst` half: the copy carries a fold's renaming.
                 if src_idx != dst_idx {
-                    self.audit_plain_range(dst_idx, boundary as i128, i64::MAX as i128 + 1);
-                    self.audit_plain_range(src_idx, boundary as i128, i64::MAX as i128 + 1);
                     let changed = self.initialized_cells_where(src_idx, |a| a >= boundary);
                     let (dst_map, src_map) = two_maps(&mut self.memory_maps, dst_idx, src_idx);
                     dst_map.merge_from(src_map, boundary);
@@ -1957,9 +1959,7 @@ impl VM {
     ) {
         let ew = self.memory_maps[map_idx].element_bit_width;
         let bw = if bit_width == 0 { ew } else { bit_width };
-        // A folded store index ends the fold audit by its role (a write), so
-        // every store's cells count as reached without a fold.
-        self.audit_plain_cells(map_idx, index, if bw <= ew { 1 } else { (bw / ew) as i64 });
+        self.audit_written_cells(map_idx, index, if bw <= ew { 1 } else { (bw / ew) as i64 });
         if bw <= ew {
             // Single cell. bw == ew is the common byte store; bw < ew is a
             // sub-element store (e.g. $store.i1 of a bool into a byte-addressed
@@ -2467,7 +2467,6 @@ impl VM {
                 let ew = self.memory_maps[map_idx].element_bit_width;
                 let bw = if *bit_width == 0 { ew } else { *bit_width };
                 let cells = if bw <= ew { 1 } else { (bw / ew) as i64 };
-                let folds = self.mem_big_folds;
                 let idx_val = self.eval_mem_i64(
                     index,
                     program,
@@ -2476,9 +2475,6 @@ impl VM {
                         ..FoldCtx::read_address(map_idx)
                     },
                 );
-                if self.audit && self.mem_big_folds == folds {
-                    self.audit_plain_cells(map_idx, idx_val, cells);
-                }
                 if bw <= ew {
                     // Single cell; mask to bw bits for a sub-element load ($load.i1).
                     let raw = self.memory_maps[map_idx].get(idx_val);
@@ -4055,17 +4051,27 @@ mod tests {
     }
 
     #[test]
-    fn audit_reports_a_folded_cell_also_reached_without_the_fold() {
-        let body = vec![
-            folded_load(4, 0, 3),
-            Stmt::Assign1 {
-                lhs: 3,
-                rhs: Expr::Load {
-                    bit_width: 8,
-                    map: Box::new(Expr::Var(0)),
-                    index: Box::new(Expr::Const(3)),
-                },
+    fn audit_reports_a_folded_cell_the_run_writes() {
+        // A plain read of the folded cell is not a conflict (the AEAD
+        // `requires` read c[10..25], the MAC reads fold onto those cells):
+        // neither model cell is written, so both keep the interpreter's value.
+        let read = Stmt::Assign1 {
+            lhs: 3,
+            rhs: Expr::Load {
+                bit_width: 8,
+                map: Box::new(Expr::Var(0)),
+                index: Box::new(Expr::Const(3)),
             },
+        };
+        let (vm, _status) = run_audit_program(vec![folded_load(4, 0, 3), read], |_| {});
+        assert!(vm.fold_conflicts().is_empty());
+        // A write of it is: the model's cell at the exact address keeps its value.
+        let body = vec![
+            Stmt::Assign1 {
+                lhs: 0,
+                rhs: store(0, 3, 5, 8),
+            },
+            folded_load(4, 0, 3),
         ];
         let (vm, _status) = run_audit_program(body, |_| {});
         assert_eq!(
@@ -4073,7 +4079,7 @@ mod tests {
             vec![(
                 "$M".to_string(),
                 3,
-                vec!["18446744073709551619".to_string(), "unfolded".to_string()]
+                vec!["18446744073709551619".to_string(), "written".to_string()]
             )]
         );
     }
@@ -4143,5 +4149,51 @@ mod tests {
         assert!(matches!(status, ExecutionStatus::Completed), "{:?}", status);
         assert_eq!(vm.entry_reads, vec![(2, 5)]);
         assert_eq!(vm.effect_calls, [0, 0, 1, 0]);
+    }
+
+    fn memset_into_n(dst: i64, len: i64) -> (Vec<Stmt>, impl FnOnce(&mut VM)) {
+        let body = vec![
+            Stmt::QuantMemsetWrite {
+                m_ret: 1,
+                dst: 2,
+                len: 3,
+                val: 4,
+            },
+            Stmt::QuantMemsetPreserveLt {
+                m_ret: 1,
+                m_src: 0,
+                dst: 2,
+            },
+            Stmt::QuantMemsetPreserveGe {
+                m_ret: 1,
+                m_src: 0,
+                dst: 2,
+                len: 3,
+            },
+            folded_load(5, 1, 3),
+        ];
+        let entry = move |vm: &mut VM| {
+            vm.memory_maps[0].set(3, 9);
+            vm.set_scalar(2, dst, true);
+            vm.set_scalar(3, len, true);
+            vm.set_scalar(4, 7, true);
+        };
+        (body, entry)
+    }
+
+    #[test]
+    fn audit_a_memset_s_preserved_cells_keep_a_fold_s_renaming() {
+        // fail-before: the preserve halves marked every cell below dst and
+        // from dst + len on as reached without a fold, so any fold after a
+        // memset anywhere else was a conflict (the AEAD tag-root witness)
+        let (body, entry) = memset_into_n(100, 4);
+        let (vm, status) = run_audit_program(body, entry);
+        assert!(matches!(status, ExecutionStatus::Completed), "{:?}", status);
+        assert!(matches!(vm.vars[5], Value::Scalar(9)));
+        assert!(vm.fold_conflicts().is_empty());
+        // the written region does reach the folded cell
+        let (body, entry) = memset_into_n(0, 8);
+        let (vm, _status) = run_audit_program(body, entry);
+        assert_eq!(vm.fold_conflicts().len(), 1);
     }
 }

@@ -902,9 +902,8 @@ def run_native(program, program_inputs, input_name, raw_log_path, *,
     ``mem_folds`` (each out-of-i64 value folded mod 2^64 at the memory
     interface, with its role, access, map and exact value; at most
     ``MEM_FOLD_LOG_CAP``), ``mem_folds_truncated``, ``mem_fold_conflicts``
-    (cells a folded read reached that another access reached without that
-    fold) and ``entry_reads`` (each variable whose entry value the run read,
-    with that value).
+    (cells a folded read reached that the run also wrote) and ``entry_reads``
+    (each variable whose entry value the run read, with that value).
     """
     from interpreter.utils.inputs import ProgramInputs
 
