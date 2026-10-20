@@ -165,11 +165,20 @@ def build_native_input_meta(program, impl_decl):
         if alias in declared_names and target in declared_names
     }
 
+    from interpreter.utils.inputs import compiled_input_channels
+
     return {
         "static_scalars": compute_static_scalars(program),
         "arr_inputs": arr_inputs,
         "field_inputs": field_inputs,
         "ptr_aliases": ptr_aliases,
+        # The ``.shadow`` names that are input channels (entry ``.shadow``
+        # formals and ``.shadow`` nondet results), each with its kind: the
+        # native loader requires a shadow payload only for these and refuses
+        # a ``.shadow`` payload for any other name
+        # (``interpreter.utils.inputs.compiled_input_channels``).
+        "shadow_input_channels": compiled_input_channels(
+            program, implementation=impl_decl).shadow_channel_kinds(),
     }
 
 
@@ -194,6 +203,19 @@ def _validate_native_meta_shape(native_meta):
         if type(native_meta.get(key)) is not dict:
             raise ValueError(
                 f"SWCP input metadata field {key!r} must be an object"
+            )
+    channels = native_meta.get("shadow_input_channels")
+    if type(channels) is not dict:
+        raise ValueError(
+            "SWCP input metadata has no shadow_input_channels object (written "
+            "before the input-channel contract); rebuild the sidecar"
+        )
+    for name, kind in channels.items():
+        if (type(name) is not str or not name.endswith(".shadow")
+                or kind not in ("entry", "nondet")):
+            raise ValueError(
+                "SWCP input metadata shadow_input_channels must map .shadow "
+                "names to 'entry' or 'nondet'"
             )
 
 

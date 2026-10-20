@@ -12,6 +12,108 @@ use std::sync::Arc;
 
 const MASK_64: i64 = -1i64; // all bits set = u64::MAX as i64
 
+/// At most this many folded memory accesses are logged per audit run; the
+/// rest only set `mem_folds_truncated`.
+pub const MEM_FOLD_LOG_CAP: usize = 65_536;
+
+/// One out-of-i64 exact value folded mod 2^64 at the memory interface,
+/// logged in an audit run (`VM::set_audit`).  `role` is `address`, `value`,
+/// `length` or `argument`; `access` is `read`, `write` or `none`; `map` is
+/// the memory map the folded address or value belongs to, when there is one.
+#[derive(Debug, Clone)]
+pub struct MemFold {
+    pub pc: u32,
+    pub map: Option<String>,
+    pub role: &'static str,
+    pub access: &'static str,
+    pub exact: String,
+    pub folded: i64,
+}
+
+/// Where a memory-interface value is used (for the fold log).
+#[derive(Debug, Clone, Copy)]
+pub struct FoldCtx {
+    pub role: &'static str,
+    pub access: &'static str,
+    pub map: Option<usize>,
+    /// Cells from the folded address an `address` access reaches.
+    pub cells: i64,
+}
+
+impl FoldCtx {
+    /// A store index or value whose map is resolved after its operands.
+    pub const STORE_ADDRESS: FoldCtx = FoldCtx {
+        role: "address",
+        access: "write",
+        map: None,
+        cells: 1,
+    };
+    pub const STORE_VALUE: FoldCtx = FoldCtx {
+        role: "value",
+        access: "write",
+        map: None,
+        cells: 1,
+    };
+    pub const ARGUMENT: FoldCtx = FoldCtx {
+        role: "argument",
+        access: "none",
+        map: None,
+        cells: 1,
+    };
+    pub fn read_address(map: usize) -> Self {
+        FoldCtx {
+            role: "address",
+            access: "read",
+            map: Some(map),
+            cells: 1,
+        }
+    }
+    pub fn write_address(map: usize) -> Self {
+        FoldCtx {
+            role: "address",
+            access: "write",
+            map: Some(map),
+            cells: 1,
+        }
+    }
+    pub fn write_value(map: usize) -> Self {
+        FoldCtx {
+            role: "value",
+            access: "write",
+            map: Some(map),
+            cells: 1,
+        }
+    }
+    pub fn copy_source(map: usize) -> Self {
+        FoldCtx {
+            role: "address",
+            access: "copy",
+            map: Some(map),
+            cells: 1,
+        }
+    }
+    pub fn bound(map: usize) -> Self {
+        FoldCtx {
+            role: "address",
+            access: "none",
+            map: Some(map),
+            cells: 1,
+        }
+    }
+    pub fn length() -> Self {
+        FoldCtx {
+            role: "length",
+            access: "none",
+            map: None,
+            cells: 1,
+        }
+    }
+}
+
+/// Indices of `VM::effect_calls`: executed calls whose concrete effect is not
+/// the verifier's transfer (it havocs only their results).
+pub const EFFECT_CALL_KINDS: [&str; 4] = ["read", "write", "time", "memmove"];
+
 /// Surface symbol for a Boogie binary operator (for failing-assume messages).
 fn binop_symbol(op: &BinOp) -> &'static str {
     match op {
@@ -178,6 +280,31 @@ pub struct VM {
     /// Set while a verifier assumption itself is evaluated: its reads are
     /// neither traced nor counted as the run's reads.
     evaluating_verifier_assume: bool,
+    /// Audit run (`set_audit`): log folded memory accesses (`mem_folds`),
+    /// the memory cells reached without a fold (for the fold conflicts) and
+    /// the variables whose entry value the run read (`entry_reads`).
+    audit: bool,
+    /// Audit: folded memory accesses, at most `MEM_FOLD_LOG_CAP`.
+    pub mem_folds: Vec<MemFold>,
+    /// Audit: more folded accesses happened than `mem_folds` holds.
+    pub mem_folds_truncated: bool,
+    /// Audit: the most folds `mem_folds` holds (`MEM_FOLD_LOG_CAP`).
+    mem_fold_cap: usize,
+    /// Audit: per memory map index, the cells folded accesses reached, each
+    /// with the exact addresses that reached it.
+    fold_cells: FxHashMap<(usize, i64), FxHashSet<String>>,
+    /// Audit: memory cells reached by an access without a fold (single cells).
+    plain_cells: FxHashSet<(usize, i64)>,
+    /// Audit: memory ranges reached without a fold (map, low, high exclusive).
+    plain_ranges: Vec<(usize, i128, i128)>,
+    /// Executed effect calls (`EFFECT_CALL_KINDS` order).
+    pub effect_calls: [u64; 4],
+    /// Audit: per variable since execution start: 0 untouched, 1 its entry
+    /// value was read, 2 written (or havocked) before any read.
+    entry_touch: Vec<u8>,
+    /// Audit: (variable, entry value) of each variable whose entry value
+    /// the run read, in first-read order.
+    pub entry_reads: Vec<(VarId, i64)>,
 }
 
 /// Two's-complement fold of an exact integer into the 64-bit address/value
@@ -296,7 +423,151 @@ impl VM {
             constrained: Vec::new(),
             constrained_read: None,
             evaluating_verifier_assume: false,
+            audit: false,
+            mem_folds: Vec::new(),
+            mem_folds_truncated: false,
+            mem_fold_cap: MEM_FOLD_LOG_CAP,
+            fold_cells: FxHashMap::default(),
+            plain_cells: FxHashSet::default(),
+            plain_ranges: Vec::new(),
+            effect_calls: [0; 4],
+            entry_touch: Vec::new(),
+            entry_reads: Vec::new(),
         }
+    }
+
+    /// Whether this is an audit run (`set_audit`).
+    pub fn is_audit(&self) -> bool {
+        self.audit
+    }
+
+    /// Make this an audit run (call after the inputs are installed, before
+    /// execution): fold log, fold conflicts and entry reads are recorded.
+    pub fn set_audit(&mut self, enabled: bool) {
+        self.audit = enabled;
+        self.entry_touch = if enabled {
+            vec![0; self.vars.len()]
+        } else {
+            Vec::new()
+        };
+        self.entry_reads.clear();
+        self.mem_folds.clear();
+        self.mem_folds_truncated = false;
+        self.fold_cells.clear();
+        self.plain_cells.clear();
+        self.plain_ranges.clear();
+    }
+
+    /// Audit: a write or havoc of the variable since execution start.
+    #[inline]
+    fn audit_note_write(&mut self, vid: usize) {
+        if self.audit {
+            if let Some(touch) = self.entry_touch.get_mut(vid) {
+                if *touch == 0 {
+                    *touch = 2;
+                }
+            }
+        }
+    }
+
+    /// Audit: a statement (or a verifier assumption being evaluated) read the
+    /// variable.  An assumption's read counts: the model blocks a state whose
+    /// value falsifies it, so the run depends on the value it read.
+    #[inline]
+    fn audit_note_read(&mut self, vid: usize) {
+        if self.audit {
+            if let Some(touch) = self.entry_touch.get_mut(vid) {
+                if *touch == 0 {
+                    *touch = 1;
+                    if let Value::Scalar(v) = &self.vars[vid] {
+                        let v = *v;
+                        self.entry_reads.push((vid as VarId, v));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Audit: log one fold of an out-of-i64 exact value.
+    fn audit_fold(&mut self, ctx: FoldCtx, exact: &BigInt, folded: i64) {
+        if !self.audit {
+            return;
+        }
+        if ctx.role == "address" {
+            if let Some(map) = ctx.map {
+                for offset in 0..ctx.cells.max(1) {
+                    let cell = self.memory_maps[map].cell_address(folded.wrapping_add(offset));
+                    self.fold_cells
+                        .entry((map, cell))
+                        .or_default()
+                        .insert((exact + BigInt::from(offset)).to_string());
+                }
+            }
+        }
+        if self.mem_folds.len() >= self.mem_fold_cap {
+            self.mem_folds_truncated = true;
+            return;
+        }
+        let map = ctx.map.map(|idx| self.memory_maps[idx].name.clone());
+        self.mem_folds.push(MemFold {
+            pc: self.pc,
+            map,
+            role: ctx.role,
+            access: ctx.access,
+            exact: exact.to_string(),
+            folded,
+        });
+    }
+
+    /// Audit: `count` cells of `map` from `start` reached without a fold.
+    #[inline]
+    fn audit_plain_cells(&mut self, map: usize, start: i64, count: i64) {
+        if !self.audit || count <= 0 {
+            return;
+        }
+        if count <= 8 {
+            for offset in 0..count {
+                let cell = self.memory_maps[map].cell_address(start.wrapping_add(offset));
+                self.plain_cells.insert((map, cell));
+            }
+        } else {
+            self.audit_plain_range(map, start as i128, start as i128 + count as i128);
+        }
+    }
+
+    /// Audit: every cell of `map` in `[low, high)` may be reached without a
+    /// fold (a range copy, fill or merge).
+    #[inline]
+    fn audit_plain_range(&mut self, map: usize, low: i128, high: i128) {
+        if self.audit && low < high {
+            self.plain_ranges.push((map, low, high));
+        }
+    }
+
+    /// Audit: the cells folded accesses reached that are also reached
+    /// another way -- without a fold, or by a fold from another exact
+    /// address -- as (map name, cell, exact addresses).
+    pub fn fold_conflicts(&self) -> Vec<(String, i64, Vec<String>)> {
+        let mut out = Vec::new();
+        let mut cells: Vec<_> = self.fold_cells.iter().collect();
+        cells.sort_by_key(|((map, cell), _)| (*map, *cell));
+        for ((map, cell), exacts) in cells {
+            let at = *cell as i128;
+            let plain = self.plain_cells.contains(&(*map, *cell))
+                || self
+                    .plain_ranges
+                    .iter()
+                    .any(|(m, low, high)| *m == *map && at >= *low && at < *high);
+            if plain || exacts.len() > 1 {
+                let mut exacts: Vec<String> = exacts.iter().cloned().collect();
+                exacts.sort();
+                if plain {
+                    exacts.push("unfolded".to_string());
+                }
+                out.push((self.memory_maps[*map].name.clone(), *cell, exacts));
+            }
+        }
+        out
     }
 
     /// Evaluate verifier assumptions in this run (`check_verifier_assume`).
@@ -313,6 +584,7 @@ impl VM {
     /// A program write or input install: the variable has a value of the run.
     #[inline]
     fn note_assigned(&mut self, vid: usize) {
+        self.audit_note_write(vid);
         if self.check_verifier_assumes {
             self.free[vid] = false;
             self.free_read[vid] = false;
@@ -323,6 +595,7 @@ impl VM {
     /// A statement read the variable (not an assumption being checked).
     #[inline]
     fn note_read(&mut self, vid: usize) {
+        self.audit_note_read(vid);
         if self.check_verifier_assumes && !self.evaluating_verifier_assume {
             if self.constrained[vid] {
                 if self.constrained_read.is_none() {
@@ -914,11 +1187,19 @@ impl VM {
     /// — used by the memcpy/memset/read handlers whose operands are
     /// 64-bit addresses/lengths by construction.
     #[inline]
-    fn get_scalar_mem(&mut self, var_id: VarId) -> i64 {
+    fn get_scalar_mem(&mut self, var_id: VarId, ctx: FoldCtx) -> i64 {
         if let Value::Big(b) = &self.vars[var_id as usize] {
             let folded = fold_big_to_i64(b);
+            let exact = if self.audit {
+                Some((**b).clone())
+            } else {
+                None
+            };
             self.note_read(var_id as usize);
             self.mem_big_folds += 1;
+            if let Some(exact) = exact {
+                self.audit_fold(ctx, &exact, folded);
+            }
             return folded;
         }
         self.get_scalar(var_id)
@@ -995,6 +1276,7 @@ impl VM {
                     .record(var_id, 0, self.pc, self.curr_block_id, OP_WRITE);
             }
             self.vars[vid] = Value::Scalar(0);
+            self.audit_note_write(vid);
             // A havocked variable is arbitrary in the model; 0 is the VM's
             // stand-in for it.
             if self.check_verifier_assumes {
@@ -1261,7 +1543,17 @@ impl VM {
                 self.scratch_evals = vals;
             }
             Stmt::Assert { expr } => {
-                if !self.eval_bool(expr, program) {
+                let holds = self.eval_bool(expr, program);
+                // A condition that read a value a false verifier assumption
+                // left unknown is not evaluated on a model state: the run
+                // ends `verifier_assume_value` (as after any other statement),
+                // never as a violation of this assertion.
+                if self.constrained_read.is_some() {
+                    if let Some(status) = self.take_constrained_read(program) {
+                        return Err(status);
+                    }
+                }
+                if !holds {
                     return Err(ExecutionStatus::AssertViolation {
                         pc: self.pc,
                         block: self.block_name(program),
@@ -1393,6 +1685,7 @@ impl VM {
                 self.execute_printf(args, program);
             }
             Stmt::CallTime { assignments, args } => {
+                self.effect_calls[2] += 1;
                 // Evaluate args for side effects
                 for arg in args {
                     self.eval(arg, program);
@@ -1406,6 +1699,7 @@ impl VM {
                 }
             }
             Stmt::CallWrite { assignments, args } => {
+                self.effect_calls[1] += 1;
                 for arg in args {
                     self.eval(arg, program);
                 }
@@ -1416,6 +1710,7 @@ impl VM {
                 }
             }
             Stmt::CallRead { args } => {
+                self.effect_calls[0] += 1;
                 let vals: Vec<EvalResult> = args.iter().map(|a| self.eval(a, program)).collect();
                 // args: [fd, fd_shadow, buf_ptr, buf_ptr_shadow, read_len, read_len_shadow]
                 let buf_ptr = match &vals[2] {
@@ -1456,7 +1751,11 @@ impl VM {
                 }
             }
             Stmt::CallMemmove { args } => {
-                let vals: Vec<i64> = args.iter().map(|a| self.eval_mem_i64(a, program)).collect();
+                self.effect_calls[3] += 1;
+                let vals: Vec<i64> = args
+                    .iter()
+                    .map(|a| self.eval_mem_i64(a, program, FoldCtx::ARGUMENT))
+                    .collect();
                 match vals.as_slice() {
                     // Unshadowed LLVM ABI: (dst, src, len, is_volatile).
                     // Every byte map represents the same address space here,
@@ -1514,20 +1813,23 @@ impl VM {
                 len,
                 val,
             } => {
-                let dst_val = self.get_scalar_mem(*dst);
-                let len_val = self.get_scalar_mem(*len);
-                let folds = self.mem_big_folds;
-                let val_val = self.get_scalar_mem(*val);
-                let exact = self.mem_big_folds == folds;
                 let map_idx = self.get_map_idx(*m_ret);
+                let dst_val = self.get_scalar_mem(*dst, FoldCtx::write_address(map_idx));
+                let len_val = self.get_scalar_mem(*len, FoldCtx::length());
+                let folds = self.mem_big_folds;
+                let val_val = self.get_scalar_mem(*val, FoldCtx::write_value(map_idx));
+                let exact = self.mem_big_folds == folds;
+                self.audit_plain_cells(map_idx, dst_val, len_val);
                 self.memory_maps[map_idx].fill_range(dst_val, len_val, val_val);
                 self.trace_mem_element_writes(map_idx, dst_val, len_val, exact, |_| val_val);
             }
             Stmt::QuantMemsetPreserveLt { m_ret, m_src, dst } => {
-                let dst_val = self.get_scalar_mem(*dst);
                 let src_idx = self.get_map_idx(*m_src);
                 let dst_idx = self.get_map_idx(*m_ret);
+                let dst_val = self.get_scalar_mem(*dst, FoldCtx::bound(dst_idx));
                 if src_idx != dst_idx {
+                    self.audit_plain_range(dst_idx, i64::MIN as i128, dst_val as i128);
+                    self.audit_plain_range(src_idx, i64::MIN as i128, dst_val as i128);
                     let changed = self.initialized_cells_where(src_idx, |a| a < dst_val);
                     let (dst_map, src_map) = two_maps(&mut self.memory_maps, dst_idx, src_idx);
                     dst_map.merge_below(src_map, dst_val);
@@ -1540,12 +1842,14 @@ impl VM {
                 dst,
                 len,
             } => {
-                let dst_val = self.get_scalar_mem(*dst);
-                let len_val = self.get_scalar_mem(*len);
-                let boundary = dst_val + len_val;
                 let src_idx = self.get_map_idx(*m_src);
                 let dst_idx = self.get_map_idx(*m_ret);
+                let dst_val = self.get_scalar_mem(*dst, FoldCtx::bound(dst_idx));
+                let len_val = self.get_scalar_mem(*len, FoldCtx::length());
+                let boundary = dst_val + len_val;
                 if src_idx != dst_idx {
+                    self.audit_plain_range(dst_idx, boundary as i128, i64::MAX as i128 + 1);
+                    self.audit_plain_range(src_idx, boundary as i128, i64::MAX as i128 + 1);
                     let changed = self.initialized_cells_where(src_idx, |a| a >= boundary);
                     let (dst_map, src_map) = two_maps(&mut self.memory_maps, dst_idx, src_idx);
                     dst_map.merge_from(src_map, boundary);
@@ -1559,11 +1863,13 @@ impl VM {
                 src,
                 len,
             } => {
-                let dst_val = self.get_scalar_mem(*dst);
-                let src_val = self.get_scalar_mem(*src);
-                let len_val = self.get_scalar_mem(*len);
                 let src_idx = self.get_map_idx(*m_src);
                 let dst_idx = self.get_map_idx(*m_ret);
+                let dst_val = self.get_scalar_mem(*dst, FoldCtx::write_address(dst_idx));
+                let src_val = self.get_scalar_mem(*src, FoldCtx::copy_source(src_idx));
+                let len_val = self.get_scalar_mem(*len, FoldCtx::length());
+                self.audit_plain_cells(dst_idx, dst_val, len_val);
+                self.audit_plain_cells(src_idx, src_val, len_val);
                 if src_idx == dst_idx {
                     self.memory_maps[dst_idx].move_range_all_init(src_val, dst_val, len_val);
                 } else {
@@ -1573,10 +1879,12 @@ impl VM {
                 self.trace_mem_copy_range(dst_idx, src_idx, dst_val, src_val, len_val);
             }
             Stmt::QuantMemcpyPreserveLt { m_ret, m_src, dst } => {
-                let dst_val = self.get_scalar_mem(*dst);
                 let src_idx = self.get_map_idx(*m_src);
                 let dst_idx = self.get_map_idx(*m_ret);
+                let dst_val = self.get_scalar_mem(*dst, FoldCtx::bound(dst_idx));
                 if src_idx != dst_idx {
+                    self.audit_plain_range(dst_idx, i64::MIN as i128, dst_val as i128);
+                    self.audit_plain_range(src_idx, i64::MIN as i128, dst_val as i128);
                     let changed = self.initialized_cells_where(src_idx, |a| a < dst_val);
                     let (dst_map, src_map) = two_maps(&mut self.memory_maps, dst_idx, src_idx);
                     dst_map.merge_below(src_map, dst_val);
@@ -1589,12 +1897,14 @@ impl VM {
                 dst,
                 len,
             } => {
-                let dst_val = self.get_scalar_mem(*dst);
-                let len_val = self.get_scalar_mem(*len);
-                let boundary = dst_val + len_val;
                 let src_idx = self.get_map_idx(*m_src);
                 let dst_idx = self.get_map_idx(*m_ret);
+                let dst_val = self.get_scalar_mem(*dst, FoldCtx::bound(dst_idx));
+                let len_val = self.get_scalar_mem(*len, FoldCtx::length());
+                let boundary = dst_val + len_val;
                 if src_idx != dst_idx {
+                    self.audit_plain_range(dst_idx, boundary as i128, i64::MAX as i128 + 1);
+                    self.audit_plain_range(src_idx, boundary as i128, i64::MAX as i128 + 1);
                     let changed = self.initialized_cells_where(src_idx, |a| a >= boundary);
                     let (dst_map, src_map) = two_maps(&mut self.memory_maps, dst_idx, src_idx);
                     dst_map.merge_from(src_map, boundary);
@@ -1647,6 +1957,9 @@ impl VM {
     ) {
         let ew = self.memory_maps[map_idx].element_bit_width;
         let bw = if bit_width == 0 { ew } else { bit_width };
+        // A folded store index ends the fold audit by its role (a write), so
+        // every store's cells count as reached without a fold.
+        self.audit_plain_cells(map_idx, index, if bw <= ew { 1 } else { (bw / ew) as i64 });
         if bw <= ew {
             // Single cell. bw == ew is the common byte store; bw < ew is a
             // sub-element store (e.g. $store.i1 of a bool into a byte-addressed
@@ -1681,9 +1994,9 @@ impl VM {
         };
         if !matches!(**map, Expr::Store { .. }) {
             // One store (the shape SMACK emits): no allocation.
-            let index = self.eval_mem_i64(index, program);
+            let index = self.eval_mem_i64(index, program, FoldCtx::STORE_ADDRESS);
             let folds = self.mem_big_folds;
-            let value = self.eval_mem_i64(value, program);
+            let value = self.eval_mem_i64(value, program, FoldCtx::STORE_VALUE);
             let exact = self.mem_big_folds == folds;
             let target = self.store_target(lhs, map, program);
             self.apply_store(target, *bit_width, index, value, exact, program.mode);
@@ -1704,9 +2017,9 @@ impl VM {
         chain.reverse();
         let mut stores: Vec<(u8, i64, i64, bool)> = Vec::with_capacity(chain.len());
         for (bit_width, index, value) in chain {
-            let index = self.eval_mem_i64(index, program);
+            let index = self.eval_mem_i64(index, program, FoldCtx::STORE_ADDRESS);
             let folds = self.mem_big_folds;
-            let value = self.eval_mem_i64(value, program);
+            let value = self.eval_mem_i64(value, program, FoldCtx::STORE_VALUE);
             stores.push((bit_width, index, value, self.mem_big_folds == folds));
         }
         let target = self.store_target(lhs, node, program);
@@ -1907,7 +2220,7 @@ impl VM {
         match expr {
             Expr::Var(var_id) => {
                 let vid = *var_id as usize;
-                if self.check_verifier_assumes {
+                if self.check_verifier_assumes || self.audit {
                     if let Value::Scalar(_) | Value::Big(_) = &self.vars[vid] {
                         self.note_read(vid);
                     }
@@ -2137,8 +2450,8 @@ impl VM {
                     EvalResult::MapRef(idx) => idx,
                     _ => panic!("store: expected map"),
                 };
-                let idx_val = self.eval_mem_i64(index, program);
-                let val = self.eval_mem_i64(value, program);
+                let idx_val = self.eval_mem_i64(index, program, FoldCtx::write_address(map_idx));
+                let val = self.eval_mem_i64(value, program, FoldCtx::write_value(map_idx));
                 self.apply_store(map_idx, *bit_width, idx_val, val, false, program.mode);
                 EvalResult::MapRef(map_idx)
             }
@@ -2151,9 +2464,21 @@ impl VM {
                     EvalResult::MapRef(idx) => idx,
                     _ => panic!("load: expected map"),
                 };
-                let idx_val = self.eval_mem_i64(index, program);
                 let ew = self.memory_maps[map_idx].element_bit_width;
                 let bw = if *bit_width == 0 { ew } else { *bit_width };
+                let cells = if bw <= ew { 1 } else { (bw / ew) as i64 };
+                let folds = self.mem_big_folds;
+                let idx_val = self.eval_mem_i64(
+                    index,
+                    program,
+                    FoldCtx {
+                        cells,
+                        ..FoldCtx::read_address(map_idx)
+                    },
+                );
+                if self.audit && self.mem_big_folds == folds {
+                    self.audit_plain_cells(map_idx, idx_val, cells);
+                }
                 if bw <= ew {
                     // Single cell; mask to bw bits for a sub-element load ($load.i1).
                     let raw = self.memory_maps[map_idx].get(idx_val);
@@ -2205,13 +2530,15 @@ impl VM {
     /// indices/values and external-call arguments — 64-bit address-space
     /// quantities by construction.
     #[inline]
-    fn eval_mem_i64(&mut self, expr: &Expr, program: &CompiledProgram) -> i64 {
+    fn eval_mem_i64(&mut self, expr: &Expr, program: &CompiledProgram, ctx: FoldCtx) -> i64 {
         match self.eval(expr, program) {
             EvalResult::Scalar(v) => v,
             EvalResult::Bool(b) => b as i64,
             EvalResult::Big(b) => {
                 self.mem_big_folds += 1;
-                fold_big_to_i64(&b)
+                let folded = fold_big_to_i64(&b);
+                self.audit_fold(ctx, &b, folded);
+                folded
             }
             EvalResult::MapRef(_) => panic!("Expected scalar, got map"),
         }
@@ -2246,7 +2573,10 @@ impl VM {
         if args.is_empty() {
             return; // malformed printf without format string — skip silently
         }
-        let vals: Vec<i64> = args.iter().map(|a| self.eval_mem_i64(a, program)).collect();
+        let vals: Vec<i64> = args
+            .iter()
+            .map(|a| self.eval_mem_i64(a, program, FoldCtx::ARGUMENT))
+            .collect();
 
         let m0_id = match self.m0_id {
             Some(id) => id,
@@ -3633,5 +3963,185 @@ mod tests {
         let (status, records) = run_verifier_assume_program(&program, true);
         assert!(matches!(status, ExecutionStatus::Completed));
         assert_eq!(verifier_unknowns(&records), vec![(2, 11), (4, 11)]);
+    }
+
+    // ---- audit runs (root-refutation confirmation) ----------------------
+
+    fn run_audit_program(body: Vec<Stmt>, entry: impl FnOnce(&mut VM)) -> (VM, ExecutionStatus) {
+        let mut program = CompiledProgram {
+            blocks: vec![Block {
+                name: "entry".to_string(),
+                id: 0,
+                body,
+                terminator: Stmt::Return,
+                start_pc: 10,
+                assume_cond: None,
+            }],
+            label_to_block: FxHashMap::default(),
+            var_names: Arc::new(NameTable::from(vec![
+                "$M".to_string(),
+                "$N".to_string(),
+                "$d".to_string(),
+                "$l".to_string(),
+                "$v".to_string(),
+                "$R".to_string(),
+            ])),
+            name_index: NameIndex::default(),
+            entry_block: 0,
+            entry_preconditions: vec![],
+            mem_maps: vec![],
+            num_vars: 6,
+            curr_addr_id: None,
+            curr_addr_shadow_id: None,
+            m0_id: None,
+            m0_shadow_id: None,
+            loop_header_live_vars: FxHashMap::default(),
+            is_loop_header: vec![false],
+            block_innermost_header: vec![None],
+            loop_parent_header: vec![None],
+            static_scalars: vec![],
+            mode: SemanticsMode::Int,
+        };
+        program.rebuild_runtime_name_index();
+        let mut vm = VM::new_no_trace(&program);
+        vm.init_memory_map(0, "$M".to_string(), 64, 8);
+        vm.init_memory_map(1, "$N".to_string(), 64, 8);
+        entry(&mut vm);
+        vm.set_audit(true);
+        let status = vm.execute_with_limit(&program, 100);
+        (vm, status)
+    }
+
+    fn big(value: &str) -> Expr {
+        Expr::ConstBig(Box::new(value.parse::<BigInt>().unwrap()))
+    }
+
+    fn folded_load(lhs: VarId, map: VarId, k: i64) -> Stmt {
+        // map[2^64 + k]: an Int-mode address outside i64 that folds to k
+        Stmt::Assign1 {
+            lhs,
+            rhs: Expr::Load {
+                bit_width: 8,
+                map: Box::new(Expr::Var(map)),
+                index: Box::new(Expr::BinOp {
+                    op: BinOp::Add,
+                    lhs: Box::new(big("18446744073709551616")),
+                    rhs: Box::new(Expr::Const(k)),
+                }),
+            },
+        }
+    }
+
+    #[test]
+    fn audit_logs_a_folded_read_with_its_exact_address() {
+        let (vm, status) = run_audit_program(vec![folded_load(4, 0, 3)], |vm| {
+            vm.memory_maps[0].set(3, 9);
+        });
+        assert!(matches!(status, ExecutionStatus::Completed), "{:?}", status);
+        assert!(matches!(vm.vars[4], Value::Scalar(9)));
+        assert_eq!(vm.mem_big_folds, 1);
+        assert_eq!(vm.mem_folds.len(), 1);
+        let fold = &vm.mem_folds[0];
+        assert_eq!(
+            (fold.pc, fold.map.as_deref(), fold.role, fold.access),
+            (10, Some("$M"), "address", "read")
+        );
+        assert_eq!(
+            (fold.exact.as_str(), fold.folded),
+            ("18446744073709551619", 3)
+        );
+        assert!(vm.fold_conflicts().is_empty());
+        assert!(!vm.mem_folds_truncated);
+    }
+
+    #[test]
+    fn audit_reports_a_folded_cell_also_reached_without_the_fold() {
+        let body = vec![
+            folded_load(4, 0, 3),
+            Stmt::Assign1 {
+                lhs: 3,
+                rhs: Expr::Load {
+                    bit_width: 8,
+                    map: Box::new(Expr::Var(0)),
+                    index: Box::new(Expr::Const(3)),
+                },
+            },
+        ];
+        let (vm, _status) = run_audit_program(body, |_| {});
+        assert_eq!(
+            vm.fold_conflicts(),
+            vec![(
+                "$M".to_string(),
+                3,
+                vec!["18446744073709551619".to_string(), "unfolded".to_string()]
+            )]
+        );
+    }
+
+    #[test]
+    fn audit_logs_a_value_fold_and_flags_truncation() {
+        let body = || {
+            vec![
+                Stmt::Assign1 {
+                    lhs: 0,
+                    rhs: Expr::Store {
+                        bit_width: 8,
+                        map: Box::new(Expr::Var(0)),
+                        index: Box::new(Expr::Const(1)),
+                        value: Box::new(big("18446744073709551621")),
+                    },
+                },
+                folded_load(4, 0, 1),
+            ]
+        };
+        let (vm, _status) = run_audit_program(body(), |_| {});
+        assert_eq!(vm.mem_folds.len(), 2);
+        assert_eq!(
+            (vm.mem_folds[0].role, vm.mem_folds[0].access),
+            ("value", "write")
+        );
+        assert_eq!(vm.mem_folds[0].exact, "18446744073709551621");
+        assert_eq!(
+            (vm.mem_folds[1].role, vm.mem_folds[1].access),
+            ("address", "read")
+        );
+        assert!(!vm.mem_folds_truncated);
+        let (vm, _status) = run_audit_program(body(), |vm| {
+            vm.mem_fold_cap = 1;
+        });
+        assert_eq!(vm.mem_big_folds, 2);
+        assert_eq!(vm.mem_folds.len(), 1);
+        assert!(vm.mem_folds_truncated);
+    }
+
+    #[test]
+    fn audit_records_only_entry_values_the_run_read() {
+        let body = vec![
+            // reads $d's entry value
+            Stmt::Assign1 {
+                lhs: 4,
+                rhs: Expr::Var(2),
+            },
+            // writes $l before reading it
+            Stmt::Assign1 {
+                lhs: 3,
+                rhs: Expr::Const(1),
+            },
+            Stmt::Assign1 {
+                lhs: 4,
+                rhs: Expr::Var(3),
+            },
+            Stmt::CallTime {
+                assignments: vec![5],
+                args: vec![],
+            },
+        ];
+        let (vm, status) = run_audit_program(body, |vm| {
+            vm.set_scalar(2, 5, true);
+            vm.set_scalar(3, 8, true);
+        });
+        assert!(matches!(status, ExecutionStatus::Completed), "{:?}", status);
+        assert_eq!(vm.entry_reads, vec![(2, 5)]);
+        assert_eq!(vm.effect_calls, [0, 0, 1, 0]);
     }
 }

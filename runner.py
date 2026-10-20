@@ -51,7 +51,8 @@ def _normalize_engine_result(result: dict, *, input_name: str) -> dict:
         "status", "explored_blocks", "explored_edges", "trace_records", "memory_summary",
         "external_consumed", "exec_ns", "exec_ms", "blocks_explored",
         "block_sequence_len", "no_trace", "trace_big_skips",
-        "mem_big_folds", "vars", "memory_map_count", "state_ns", "state_ms",
+        "mem_big_folds", "effect_calls", "vars", "memory_map_count",
+        "state_ns", "state_ms",
     }
     missing = required - result.keys()
     if missing:
@@ -887,13 +888,23 @@ def run_native(program, program_inputs, input_name, raw_log_path, *,
                debug_logger=None, prepared=None,
                return_memory_summary=True,
                quiet=True, max_steps=0, return_scalar_summary=False,
-               return_raw_memory=False, check_verifier_assumes=False):
+               return_raw_memory=False, check_verifier_assumes=False,
+               audit=False):
     """Run the current Rust interpreter with canonical ``ProgramInputs``.
 
     Returns ``explored_blocks`` by default. With ``return_status=True``, returns
     the native result dict including ``status`` and any violation metadata.
     ``check_verifier_assumes`` makes the VM evaluate the verifier assumptions
     it otherwise skips (``interpreter.utils.inputs.checks_verifier_assumes``).
+    Every result carries ``effect_calls`` (executed ``read`` / ``write`` /
+    ``time`` / ``memmove`` calls, whose concrete effect is not the verifier's
+    transfer).  ``audit`` (a root-refutation confirmation run) adds
+    ``mem_folds`` (each out-of-i64 value folded mod 2^64 at the memory
+    interface, with its role, access, map and exact value; at most
+    ``MEM_FOLD_LOG_CAP``), ``mem_folds_truncated``, ``mem_fold_conflicts``
+    (cells a folded read reached that another access reached without that
+    fold) and ``entry_reads`` (each variable whose entry value the run read,
+    with that value).
     """
     from interpreter.utils.inputs import ProgramInputs
 
@@ -949,6 +960,7 @@ def run_native(program, program_inputs, input_name, raw_log_path, *,
             # long runs it is tens of millions of PyStrings — skip it.
             return_block_sequence=False,
             check_verifier_assumes=check_verifier_assumes,
+            audit=audit,
         )
     finally:
         for key, old in old_env.items():

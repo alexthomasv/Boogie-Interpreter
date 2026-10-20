@@ -453,6 +453,43 @@ fn finish_vm_result(
     // Out-of-i64 exact values folded mod 2^64 at the memory interface
     // (Int mode escape — see vm::VM::mem_big_folds).
     result.set_item("mem_big_folds", vm.mem_big_folds)?;
+    // Executed calls whose concrete effect is not the verifier's transfer.
+    let effect_calls = PyDict::new_bound(py);
+    for (kind, count) in vm::EFFECT_CALL_KINDS.iter().zip(vm.effect_calls.iter()) {
+        effect_calls.set_item(*kind, *count)?;
+    }
+    result.set_item("effect_calls", effect_calls)?;
+    if vm.is_audit() {
+        let folds = PyList::empty_bound(py);
+        for fold in &vm.mem_folds {
+            let d = PyDict::new_bound(py);
+            d.set_item("pc", fold.pc)?;
+            d.set_item("map", fold.map.as_deref())?;
+            d.set_item("role", fold.role)?;
+            d.set_item("access", fold.access)?;
+            d.set_item("exact", fold.exact.as_str())?;
+            d.set_item("folded", fold.folded)?;
+            folds.append(d)?;
+        }
+        result.set_item("mem_folds", folds)?;
+        result.set_item("mem_folds_truncated", vm.mem_folds_truncated)?;
+        let conflicts = PyList::empty_bound(py);
+        for (map, cell, exacts) in vm.fold_conflicts() {
+            let d = PyDict::new_bound(py);
+            d.set_item("map", map)?;
+            d.set_item("cell", cell)?;
+            d.set_item("reached_by", exacts)?;
+            conflicts.append(d)?;
+        }
+        result.set_item("mem_fold_conflicts", conflicts)?;
+        let entry_reads = PyDict::new_bound(py);
+        for (vid, value) in &vm.entry_reads {
+            if let Some(name) = program.var_names.get(*vid as usize) {
+                entry_reads.set_item(name, *value)?;
+            }
+        }
+        result.set_item("entry_reads", entry_reads)?;
+    }
     result.set_item("vars", program.var_names.len())?;
     result.set_item("memory_map_count", vm.memory_maps.len())?;
     debug_log::event(
@@ -630,7 +667,7 @@ fn execute(
 /// PyO3 AST lowering and removes per-input Environment construction and dict
 /// handoff.
 #[pyfunction]
-#[pyo3(signature = (compiled, native_meta, program_inputs, raw_log_path, extra_data=None, log_read=true, no_trace=false, return_memory_summary=true, quiet=true, max_steps=0, return_scalar_summary=false, return_raw_memory=false, return_block_sequence=true, raw_memory_maps=None, return_coverage=true, check_verifier_assumes=false))]
+#[pyo3(signature = (compiled, native_meta, program_inputs, raw_log_path, extra_data=None, log_read=true, no_trace=false, return_memory_summary=true, quiet=true, max_steps=0, return_scalar_summary=false, return_raw_memory=false, return_block_sequence=true, raw_memory_maps=None, return_coverage=true, check_verifier_assumes=false, audit=false))]
 fn execute_inputs(
     py: Python<'_>,
     compiled: &Bound<'_, PyAny>,
@@ -649,6 +686,7 @@ fn execute_inputs(
     raw_memory_maps: Option<Vec<String>>,
     return_coverage: bool,
     check_verifier_assumes: bool,
+    audit: bool,
 ) -> PyResult<PyObject> {
     let wrapper: PyRef<'_, CompiledProgramWrapper> = compiled.extract()?;
     let program = &wrapper.inner;
@@ -678,6 +716,9 @@ fn execute_inputs(
         extra_data,
     )?;
     let state_elapsed = state_start.elapsed();
+    // After the inputs are installed: they are the entry state, not reads
+    // or writes of the run.
+    vm.set_audit(audit);
 
     if let Some(map_names) = raw_memory_maps.as_deref() {
         if !return_raw_memory {
@@ -943,5 +984,7 @@ fn swoosh_interp(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(load_raw_log_to_redis, m)?)?;
     m.add_function(wrap_pyfunction!(build_trace_index_sqlite, m)?)?;
     m.add_class::<CompiledProgramWrapper>()?;
+    m.add("MEM_FOLD_LOG_CAP", vm::MEM_FOLD_LOG_CAP)?;
+    m.add("EFFECT_CALL_KINDS", vm::EFFECT_CALL_KINDS.to_vec())?;
     Ok(())
 }

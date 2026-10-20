@@ -184,6 +184,104 @@ def complete_shadow_lanes(
     return ProgramInputs(variables, extra_data=program_inputs.extra_data)
 
 
+# ---------------------------------------------------------------------------
+# Compiled input channels: which names an input file may give a value
+# ---------------------------------------------------------------------------
+#
+# The one owner of the channel contract.  A compiled program reads input
+# values through exactly two kinds of channel: an entry formal of its
+# entrypoint (``.shadow`` formals included), and the result of a nondet call
+# (``__VERIFIER_nondet_*`` / ``__SMACK_nondet_*``; a ``havoc_seq`` / ``int_seq``
+# of the input file, one value per execution of a call that assigns it).
+# A ``.shadow`` name is a channel exactly when it is one of these: an entry
+# ``.shadow`` formal, or the result of a nondet call (in a self-composed
+# region the shadow lane calls its own nondet procedure).  Every other
+# ``.shadow`` variable is computed by the program -- after a nondet call in
+# the cross product the shadowing pass writes ``X.shadow := X``
+# (``passes.transform.shadowing``) -- and is not an input.
+#
+# The materializer (``src.proof_receipt.counterexample``) and the native
+# loader's shadow check (``build_native_input_meta`` ->
+# ``shadow_input_channels`` -> ``input_state.rs``) both read this.
+
+
+@dataclass(frozen=True)
+class InputChannels:
+    """The compiled entry implementation's input channels.
+
+    ``nondet_calls`` / ``shadow_nondet_calls`` are ``(pc, symbol)`` pairs in
+    the entry implementation's statement numbering
+    (``initialize_code_metadata``).
+    """
+
+    entry_parameters: tuple[str, ...]
+    entry_shadow_parameters: tuple[str, ...]
+    nondet_calls: tuple[tuple[int, str], ...]
+    shadow_nondet_calls: tuple[tuple[int, str], ...]
+
+    def shadow_channel_kinds(self) -> dict[str, str]:
+        """Every ``.shadow`` channel name -> ``entry`` | ``nondet``."""
+        kinds = {name: "entry" for name in self.entry_shadow_parameters}
+        for _pc, symbol in self.shadow_nondet_calls:
+            kinds.setdefault(symbol, "nondet")
+        return dict(sorted(kinds.items()))
+
+
+def compiled_input_channels(program, implementation=None) -> InputChannels:
+    """The input channels of ``program``'s entry implementation.
+
+    ``implementation`` defaults to the ``{:entrypoint}`` implementation
+    (``find_entry_point``).  Raises ``ValueError`` when there is none or an
+    entry formal does not have exactly one name.
+    """
+    from interpreter.utils.program import (
+        RE_SMACK_NONDET,
+        RE_VERIFIER,
+        initialize_code_metadata,
+    )
+
+    if implementation is None:
+        implementation = find_entry_point(program)
+    if implementation is None:
+        raise ValueError("compiled program has no entrypoint")
+    names = []
+    shadow_names = []
+    for parameter in getattr(implementation, "parameters", ()) or ():
+        if len(parameter.names) != 1:
+            raise ValueError("entry parameter does not have a singular name")
+        symbol = str(parameter.names[0])
+        (shadow_names if symbol.endswith(SHADOW_SUFFIX) else names).append(symbol)
+
+    pc_to_stmt = initialize_code_metadata(implementation)[0]
+    nondet_calls = []
+    shadow_nondet_calls = []
+    for pc, statement in sorted(pc_to_stmt.items()):
+        if not isinstance(statement, CallStatement):
+            continue
+        procedure = str(getattr(
+            getattr(statement, "procedure", None), "name", ""))
+        if not (RE_VERIFIER.fullmatch(procedure)
+                or RE_SMACK_NONDET.fullmatch(procedure)):
+            continue
+        for assignment in getattr(statement, "assignments", ()) or ():
+            symbol = str(getattr(assignment, "name", assignment))
+            if not symbol:
+                continue
+            pair = (int(pc), symbol)
+            destination = (shadow_nondet_calls if symbol.endswith(SHADOW_SUFFIX)
+                           else nondet_calls)
+            if pair in destination:
+                raise ValueError(
+                    "compiled nondet call assigns one channel more than once")
+            destination.append(pair)
+    return InputChannels(
+        entry_parameters=tuple(sorted(names)),
+        entry_shadow_parameters=tuple(sorted(shadow_names)),
+        nondet_calls=tuple(nondet_calls),
+        shadow_nondet_calls=tuple(shadow_nondet_calls),
+    )
+
+
 def _entry_procedure_contract(program):
     """The entrypoint's procedure declaration (its contract), else the entry."""
     try:

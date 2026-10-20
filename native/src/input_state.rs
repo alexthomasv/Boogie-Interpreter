@@ -71,7 +71,8 @@ pub fn initialize_vm_from_inputs(
     let arr_inputs = parse_array_meta(native_meta)?;
     let field_inputs = parse_field_meta(native_meta)?;
     let ptr_aliases = parse_string_map(native_meta, "ptr_aliases")?;
-    validate_shadow_inputs(program, &variables, &arr_inputs, &field_inputs)?;
+    let shadow_channels = parse_shadow_input_channels(native_meta)?;
+    validate_shadow_inputs(&variables, &arr_inputs, &field_inputs, &shadow_channels)?;
 
     load_scalar_inputs(program, vm, &variables)?;
     load_havoc_sequences(program, vm, &variables)?;
@@ -546,12 +547,70 @@ fn extract_extra_data(program_inputs: &Bound<'_, PyAny>) -> PyResult<Option<Vec<
     extra.extract::<Vec<u8>>().map(Some)
 }
 
+/// The `.shadow` input channels of the compiled entry (name -> `entry` |
+/// `nondet`), from `interpreter.utils.inputs.compiled_input_channels` via
+/// `build_native_input_meta`.  A `.shadow` variable outside this map is
+/// computed by the program (`X.shadow := X` after a nondet call in the cross
+/// product), so it is neither required nor accepted as an input.
+fn parse_shadow_input_channels(
+    native_meta: &Bound<'_, PyDict>,
+) -> PyResult<BTreeMap<String, String>> {
+    let obj = native_meta
+        .get_item("shadow_input_channels")?
+        .ok_or_else(|| {
+            pyo3::exceptions::PyKeyError::new_err(
+                "shadow_input_channels (native input metadata written before the \
+             input-channel contract; rebuild it)",
+            )
+        })?;
+    let dict: &Bound<'_, PyDict> = obj.downcast()?;
+    let mut out = BTreeMap::new();
+    for (k, v) in dict.iter() {
+        out.insert(k.extract::<String>()?, v.extract::<String>()?);
+    }
+    Ok(out)
+}
+
+fn not_a_shadow_channel(name: &str, shadow_channels: &BTreeMap<String, String>) -> PyErr {
+    let list = |kind: &str| {
+        let names: Vec<&str> = shadow_channels
+            .iter()
+            .filter(|(_, k)| k.as_str() == kind)
+            .map(|(n, _)| n.as_str())
+            .collect();
+        if names.is_empty() {
+            "none".to_string()
+        } else {
+            names.join(", ")
+        }
+    };
+    pyo3::exceptions::PyValueError::new_err(format!(
+        "input names {name:?}, which is not an input channel of the compiled program \
+         (the program computes it); .shadow entry formals: {}; .shadow nondet results: {}",
+        list("entry"),
+        list("nondet")
+    ))
+}
+
 fn validate_shadow_inputs(
-    program: &CompiledProgram,
     variables: &Bound<'_, PyDict>,
     arr_inputs: &FxHashMap<String, Vec<ArrayMeta>>,
     field_inputs: &FxHashMap<String, Vec<FieldMeta>>,
+    shadow_channels: &BTreeMap<String, String>,
 ) -> PyResult<()> {
+    // A scalar or nondet-sequence payload for a `.shadow` name that is not a
+    // channel would silently replace its base's sequence
+    // (`havoc_output_aliases`) or a value the program computes.  Buffer and
+    // struct payloads are checked against the memory metadata below.
+    for (key, inp) in variables.iter() {
+        let name: String = key.extract()?;
+        if name.ends_with(".shadow")
+            && !shadow_channels.contains_key(&name)
+            && (input_value(&inp)?.is_some() || input_havoc_attr(&inp)?.is_some())
+        {
+            return Err(not_a_shadow_channel(&name, shadow_channels));
+        }
+    }
     for (key, inp) in variables.iter() {
         let name: String = key.extract()?;
         if name.ends_with(".shadow") {
@@ -563,7 +622,7 @@ fn validate_shadow_inputs(
         let has_havoc = input_havoc_attr(&inp)?.is_some();
         let buffers = input_list_attr(&inp, "buffers")?;
         let fields = input_list_attr(&inp, "struct")?;
-        let scalar_shadow = program.lookup_var(&shadow_name).is_some();
+        let scalar_shadow = shadow_channels.contains_key(&shadow_name);
         let shadow_array_count = shadow_array_count(arr_inputs, &shadow_name);
         let shadow_field_count = shadow_field_count(field_inputs, &shadow_name);
 
