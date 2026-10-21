@@ -459,6 +459,44 @@ fn finish_vm_result(
         effect_calls.set_item(*kind, *count)?;
     }
     result.set_item("effect_calls", effect_calls)?;
+    // Evaluations the verifier's encoding does not model as the interpreter
+    // evaluates them (`$isExternal`), outside verifier-assumption evaluation.
+    let unmodelled = PyDict::new_bound(py);
+    for (kind, count) in vm::UNMODELLED_EVAL_KINDS
+        .iter()
+        .zip(vm.unmodelled_evals.iter())
+    {
+        unmodelled.set_item(*kind, *count)?;
+    }
+    result.set_item("unmodelled_evals", unmodelled)?;
+    // Memory semantics of this run: `model` (integer encoding, the model's
+    // `M[p := v]` / `M[p]`), `interpreter` (integer encoding, byte-level
+    // masking and splitting) or `bit_vector` (the prelude's own byte-level
+    // semantics).
+    result.set_item(
+        "memory_semantics",
+        match (program.mode, vm.is_model_memory()) {
+            (opcodes::SemanticsMode::Bv, _) => "bit_vector",
+            (_, true) => "model",
+            (_, false) => "interpreter",
+        },
+    )?;
+    // Memory-state records whose cell does not hold the program value.
+    result.set_item("mem_undetermined", vm.mem_undetermined)?;
+    if vm.is_model_semantics() {
+        result.set_item("model_semantics", true)?;
+        // Entry cells the run fixed at a load: [map, address, width, value].
+        let fixed = PyList::empty_bound(py);
+        for (vid, address, width, value) in &vm.entry_cells_fixed {
+            let row = PyList::empty_bound(py);
+            row.append(program.var_names.get(*vid as usize))?;
+            row.append(*address)?;
+            row.append(*width)?;
+            row.append(*value)?;
+            fixed.append(row)?;
+        }
+        result.set_item("entry_cells_fixed", fixed)?;
+    }
     if vm.is_audit() {
         let folds = PyList::empty_bound(py);
         for fold in &vm.mem_folds {
@@ -489,6 +527,21 @@ fn finish_vm_result(
             }
         }
         result.set_item("entry_reads", entry_reads)?;
+        let unrepresentable = PyList::empty_bound(py);
+        for vid in &vm.entry_reads_unrepresentable {
+            if let Some(name) = program.var_names.get(*vid as usize) {
+                unrepresentable.append(name)?;
+            }
+        }
+        result.set_item("entry_reads_unrepresentable", unrepresentable)?;
+        let unknowns = PyList::empty_bound(py);
+        for (vid, pc) in &vm.verifier_assume_unknowns {
+            let d = PyDict::new_bound(py);
+            d.set_item("name", program.var_names.get(*vid as usize))?;
+            d.set_item("pc", *pc)?;
+            unknowns.append(d)?;
+        }
+        result.set_item("verifier_assume_unknowns", unknowns)?;
     }
     result.set_item("vars", program.var_names.len())?;
     result.set_item("memory_map_count", vm.memory_maps.len())?;
@@ -667,7 +720,7 @@ fn execute(
 /// PyO3 AST lowering and removes per-input Environment construction and dict
 /// handoff.
 #[pyfunction]
-#[pyo3(signature = (compiled, native_meta, program_inputs, raw_log_path, extra_data=None, log_read=true, no_trace=false, return_memory_summary=true, quiet=true, max_steps=0, return_scalar_summary=false, return_raw_memory=false, return_block_sequence=true, raw_memory_maps=None, return_coverage=true, check_verifier_assumes=false, audit=false))]
+#[pyo3(signature = (compiled, native_meta, program_inputs, raw_log_path, extra_data=None, log_read=true, no_trace=false, return_memory_summary=true, quiet=true, max_steps=0, return_scalar_summary=false, return_raw_memory=false, return_block_sequence=true, raw_memory_maps=None, return_coverage=true, check_verifier_assumes=false, audit=false, model_semantics=false, entry_cells=None))]
 fn execute_inputs(
     py: Python<'_>,
     compiled: &Bound<'_, PyAny>,
@@ -687,6 +740,8 @@ fn execute_inputs(
     return_coverage: bool,
     check_verifier_assumes: bool,
     audit: bool,
+    model_semantics: bool,
+    entry_cells: Option<Vec<(String, i64, i64)>>,
 ) -> PyResult<PyObject> {
     let wrapper: PyRef<'_, CompiledProgramWrapper> = compiled.extract()?;
     let program = &wrapper.inner;
@@ -702,6 +757,28 @@ fn execute_inputs(
     vm.record_coverage = return_coverage;
     // Before the inputs are installed, so they are not free variables.
     vm.set_check_verifier_assumes(check_verifier_assumes);
+    // Before the inputs are installed: they create the memory maps.
+    vm.set_model_semantics(model_semantics, program.mode);
+    let overlay = match entry_cells {
+        Some(_) if !model_semantics => {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "entry_cells requires model_semantics=True",
+            ))
+        }
+        Some(cells) => {
+            let mut out = Vec::with_capacity(cells.len());
+            for (name, address, value) in cells {
+                let Some(vid) = program.lookup_var(&name) else {
+                    return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                        "entry_cells names {name}, which is not a program variable"
+                    )));
+                };
+                out.push((vid, address, value));
+            }
+            out
+        }
+        None => Vec::new(),
+    };
 
     if !no_trace {
         attach_raw_log(program, &mut vm, &raw_log_path)?;
@@ -715,6 +792,10 @@ fn execute_inputs(
         program_inputs,
         extra_data,
     )?;
+    // Model semantics: the installed cells are the entry image; the overlay
+    // cells are fixed entry cells of the entry state.
+    vm.begin_model_semantics(&overlay)
+        .map_err(pyo3::exceptions::PyValueError::new_err)?;
     let state_elapsed = state_start.elapsed();
     // After the inputs are installed: they are the entry state, not reads
     // or writes of the run.

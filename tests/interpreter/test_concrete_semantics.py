@@ -360,3 +360,106 @@ def test_every_result_counts_effect_calls_and_an_audit_adds_its_records(tmp_path
     assert audited["mem_folds"] == []
     assert audited["mem_folds_truncated"] is False
     assert audited["mem_fold_conflicts"] == []
+
+
+_MASK_SOURCE = """
+type i8 = int;
+type i32 = int;
+type ref = int;
+var $M.0: [ref] i8;
+procedure main($x: int);
+implementation {:entrypoint} main($x: int) {
+  var $y: int;
+entry:
+  $M.0 := $M.0[0 := $x];
+  $y := $M.0[0];
+  assert $y == $x;
+  return;
+}
+"""
+
+
+def test_model_semantics_stores_the_integer_model_s_value(tmp_path):
+    # fail-before (root refutation review F1): the interpreter masks an i8
+    # cell to 8 bits (300 -> 44), so `assert $y == $x` failed although the
+    # integer model's `M[0 := x]` holds 300.
+    plain = run_native_case(_MASK_SOURCE, scalar_inputs({"$x": 300}),
+                            tmp_path=tmp_path, test_name="mask_plain")
+    assert plain["status"] == "assert_violation"
+    assert plain["memory_semantics"] == "interpreter"
+    model = run_native_case(_MASK_SOURCE, scalar_inputs({"$x": 300}),
+                            tmp_path=tmp_path, test_name="mask_model",
+                            model_semantics=True)
+    assert model["status"] == "ok"
+    assert model["memory_semantics"] == "model"
+    assert model["mem_undetermined"] == 0
+
+
+def test_an_audit_lists_values_a_false_verifier_assumption_left_unknown(tmp_path):
+    result = run_native_case(
+        _CONSTRAINED_ASSERT_SOURCE % "true", tmp_path=tmp_path,
+        test_name="unknowns_case", check_verifier_assumes=True, audit=True)
+    assert result["status"] == "ok"
+    assert [row["name"] for row in result["verifier_assume_unknowns"]] == ["y"]
+    assert result["entry_reads_unrepresentable"] == []
+
+
+_ENTRY_CELL_SOURCE = """
+type i8 = int;
+type i32 = int;
+type ref = int;
+var $M.0: [ref] i8;
+procedure main();
+implementation {:entrypoint} main() {
+  var $y: int;
+entry:
+  $y := $M.0[5];
+  assert $y == 0;
+  return;
+}
+"""
+
+
+def test_model_semantics_reports_the_entry_cells_it_fixed_and_takes_an_overlay(tmp_path):
+    fixed = run_native_case(_ENTRY_CELL_SOURCE, tmp_path=tmp_path,
+                            test_name="entry_fixed", model_semantics=True)
+    assert fixed["status"] == "ok"
+    assert fixed["entry_cells_fixed"] == [["$M.0", 5, 8, 0]]
+    overlaid = run_native_case(_ENTRY_CELL_SOURCE, tmp_path=tmp_path,
+                               test_name="entry_overlay", model_semantics=True,
+                               entry_cells=[("$M.0", 5, 7)])
+    assert overlaid["status"] == "assert_violation"
+    assert overlaid["entry_cells_fixed"] == []
+    plain = run_native_case(_ENTRY_CELL_SOURCE, tmp_path=tmp_path,
+                            test_name="entry_plain")
+    assert "entry_cells_fixed" not in plain
+    with pytest.raises(ValueError, match="model_semantics"):
+        run_native_case(_ENTRY_CELL_SOURCE, tmp_path=tmp_path,
+                        test_name="entry_overlay_plain",
+                        entry_cells=[("$M.0", 5, 7)])
+
+
+_IS_EXTERNAL_SOURCE = """
+type i32 = int;
+type ref = int;
+function {:inline} $isExternal(p: ref) returns (bool) { false }
+procedure main($x: int);
+implementation {:entrypoint} main($x: int) {
+  var $y: int;
+entry:
+  $y := (if $isExternal($x) then 1 else 0);
+  return;
+}
+"""
+
+
+def test_every_result_counts_is_external_evaluations(tmp_path):
+    # N2: the interpreter reads `$isExternal(p)` as 0, the verifier's
+    # encoding as true; a confirmation refuses a run that evaluated one.
+    result = run_native_case(_IS_EXTERNAL_SOURCE, scalar_inputs({"$x": -200}),
+                             tmp_path=tmp_path, test_name="is_external")
+    assert result["status"] == "ok"
+    assert result["unmodelled_evals"] == {"is_external": 1}
+    plain = run_native_case(_MASK_SOURCE, scalar_inputs({"$x": 3}),
+                            tmp_path=tmp_path, test_name="no_is_external")
+    assert plain["unmodelled_evals"] == {"is_external": 0}

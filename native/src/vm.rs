@@ -114,6 +114,34 @@ impl FoldCtx {
 /// the verifier's transfer (it havocs only their results).
 pub const EFFECT_CALL_KINDS: [&str; 4] = ["read", "write", "time", "memmove"];
 
+/// Indices of `VM::unmodelled_evals`.
+pub const UNMODELLED_EVAL_KINDS: [&str; 1] = ["is_external"];
+
+/// Model memory: one map's lazy entry cells.  A cell of the map is a model
+/// cell when `model` holds it (the run stored it, fixed it, or copied it
+/// from a model cell); any other cell is the entry cell `(origin, cell)`,
+/// fixed at its first load from the origin's entry image.
+#[derive(Debug, Clone)]
+pub struct LazyMap {
+    pub origin: usize,
+    /// Model cells (a set: initialized slots of a bitset map).
+    pub model: MemoryMap,
+}
+
+impl LazyMap {
+    fn new(origin: usize, index_bw: u8) -> Self {
+        LazyMap {
+            origin,
+            model: MemoryMap::new(String::new(), index_bw, 64),
+        }
+    }
+
+    #[inline]
+    fn is_model(&self, cell: i64) -> bool {
+        self.model.get(cell) != 0
+    }
+}
+
 /// Surface symbol for a Boogie binary operator (for failing-assume messages).
 fn binop_symbol(op: &BinOp) -> &'static str {
     match op {
@@ -305,6 +333,51 @@ pub struct VM {
     /// Audit: (variable, entry value) of each variable whose entry value
     /// the run read, in first-read order.
     pub entry_reads: Vec<(VarId, i64)>,
+    /// Audit: variables whose entry value the run read while it was outside
+    /// i64 (`Value::Big`): `entry_reads` cannot state it.
+    pub entry_reads_unrepresentable: Vec<VarId>,
+    /// Audit: (variable, pc) of each variable a false verifier assumption
+    /// gave an unknown value (`check_verifier_assume`): the model's run has
+    /// another entry value for it than this run's stand-in.
+    pub verifier_assume_unknowns: Vec<(VarId, u32)>,
+    /// Model semantics (`set_model_semantics`): a root-refutation
+    /// confirmation run.  A verifier assumption that holds pins the free
+    /// variables it read (`check_verifier_assume`), and in the integer
+    /// encoding memory is the model's (`model_memory`).
+    model_semantics: bool,
+    /// Model memory (model semantics, integer encoding only): a store is the
+    /// model's `M[p := v]` (one cell, the value unmasked, whatever the access
+    /// width) and a load is `M[p]` (one cell, unmasked); an entry cell is
+    /// typed at its first load (`begin_model_semantics`).  Off: the
+    /// interpreter's byte-level semantics (element masking, little-endian
+    /// splitting of a store wider than the element, reassembly on load).
+    model_memory: bool,
+    /// Model memory, per memory map (parallel to `memory_maps`): `Some`
+    /// while the map's cells that are not model cells read the entry image
+    /// of its origin map (lazy entry cells); `None` when every cell is a
+    /// model cell (a map created or cleared during the run).
+    lazy: Vec<Option<LazyMap>>,
+    /// Model memory: the entry image of each origin map (the cells the
+    /// inputs installed, read-only), by origin map index.
+    entry_images: FxHashMap<usize, MemoryMap>,
+    /// Model memory: the value each entry cell `(origin map, cell)` was
+    /// fixed at (its first load, a memcpy source, or the entry overlay).
+    entry_fixed: FxHashMap<(usize, i64), i64>,
+    /// Model memory: (origin map owner, cell, access width, value) of each
+    /// entry cell this run fixed at a load, in fixing order (the entry
+    /// overlay of a traced re-run; empty when the run fixed none).
+    pub entry_cells_fixed: Vec<(VarId, i64, u8, i64)>,
+    /// Evaluations of expressions the verifier's encoding does not model
+    /// as the interpreter evaluates them, outside verifier-assumption
+    /// evaluation (`UNMODELLED_EVAL_KINDS` order): `$isExternal(p)` is 0 in
+    /// the interpreter, `true` in the verifier's encoding and
+    /// `p < $EXTERNS_BOTTOM` in Boogie.  Counted in every run.
+    pub unmodelled_evals: [u64; 1],
+    /// Memory-state records whose cell does not hold the program value
+    /// (`X`): masked, split, folded or out-of-context stores and entry
+    /// cells the input does not determine.  Counted only while memory
+    /// records are written.
+    pub mem_undetermined: u64,
 }
 
 /// Two's-complement fold of an exact integer into the 64-bit address/value
@@ -433,12 +506,273 @@ impl VM {
             effect_calls: [0; 4],
             entry_touch: Vec::new(),
             entry_reads: Vec::new(),
+            entry_reads_unrepresentable: Vec::new(),
+            verifier_assume_unknowns: Vec::new(),
+            model_semantics: false,
+            model_memory: false,
+            lazy: Vec::new(),
+            entry_images: FxHashMap::default(),
+            entry_fixed: FxHashMap::default(),
+            entry_cells_fixed: Vec::new(),
+            unmodelled_evals: [0; 1],
+            mem_undetermined: 0,
         }
     }
 
     /// Whether this is an audit run (`set_audit`).
     pub fn is_audit(&self) -> bool {
         self.audit
+    }
+
+    /// Make this a model-semantics run (a root-refutation confirmation run,
+    /// `model_semantics`): a verifier assumption that holds pins the free
+    /// variables it read, and in the integer encoding memory is the model's
+    /// (`model_memory`; in the bit-vector encoding the interpreter's masking
+    /// and splitting are the prelude's own semantics).  Call before any
+    /// memory map exists (before the inputs are installed), then
+    /// `begin_model_semantics` after them.
+    pub fn set_model_semantics(&mut self, enabled: bool, mode: SemanticsMode) {
+        self.model_semantics = enabled;
+        self.model_memory = enabled && mode == SemanticsMode::Int;
+        if self.model_memory {
+            for map in self.memory_maps.iter_mut() {
+                map.unmask_elements();
+            }
+        }
+    }
+
+    /// Whether this is a model-semantics run (`set_model_semantics`).
+    pub fn is_model_semantics(&self) -> bool {
+        self.model_semantics
+    }
+
+    /// Whether this run executes the model's memory (`set_model_semantics`
+    /// in the integer encoding).
+    pub fn is_model_memory(&self) -> bool {
+        self.model_memory
+    }
+
+    /// Model memory, after the inputs are installed and before execution:
+    /// each map's installed cells become its read-only entry image, every
+    /// cell of an entry map is an entry cell until the run stores, fixes or
+    /// copies it, and the `overlay` cells (map owner, address, value) are
+    /// installed as fixed entry cells (model cells of the entry state).
+    /// The images are taken before the overlay, so a traced re-run with the
+    /// overlay of a verdict run's `entry_cells_fixed` reads the same entry
+    /// image.  An overlay cell of a map variable without a map is an error.
+    pub fn begin_model_semantics(&mut self, overlay: &[(VarId, i64, i64)]) -> Result<(), String> {
+        if !self.model_memory {
+            if overlay.is_empty() {
+                return Ok(());
+            }
+            return Err("an entry-cell overlay needs model memory (integer encoding)".into());
+        }
+        self.lazy.clear();
+        self.entry_images.clear();
+        self.entry_fixed.clear();
+        self.entry_cells_fixed.clear();
+        for idx in 0..self.memory_maps.len() {
+            let map = &self.memory_maps[idx];
+            self.lazy.push(Some(LazyMap::new(idx, map.index_bit_width)));
+            self.entry_images.insert(idx, map.copy_with_name(map.name.clone()));
+        }
+        for &(var_id, address, value) in overlay {
+            let Some(&map_idx) = self.var_to_map.get(&var_id) else {
+                return Err(format!(
+                    "entry-cell overlay names {}, which has no memory map",
+                    self.var_names.get(var_id as usize).unwrap_or("?")
+                ));
+            };
+            let cell = self.memory_maps[map_idx].cell_address(address);
+            self.memory_maps[map_idx].set(cell, value);
+            self.entry_fixed.insert((map_idx, cell), value);
+            if let Some(lazy) = self.lazy[map_idx].as_mut() {
+                lazy.model.set(cell, 1);
+            }
+            self.note_entry_cells(map_idx, cell, 1, EntryShape::Plain);
+        }
+        Ok(())
+    }
+
+    /// Model memory: the value of cell `cell` of map `map_idx` read at access
+    /// width `bit_width` (0: the element width).  A model cell reads its one
+    /// cell.  An entry cell is fixed at its first load: its value is what
+    /// the interpreter's byte-level load of that width reads from the
+    /// origin's entry image (or the value the cell was already fixed at),
+    /// and it is a model cell from then on (`entry_cells_fixed`).
+    fn model_load(&mut self, map_idx: usize, cell: i64, bit_width: u8) -> i64 {
+        let origin = match self.lazy.get(map_idx) {
+            Some(Some(lazy)) if !lazy.is_model(cell) => lazy.origin,
+            _ => return self.memory_maps[map_idx].get(cell),
+        };
+        let value = self.fix_entry_cell(origin, cell, bit_width);
+        self.memory_maps[map_idx].set(cell, value);
+        if let Some(lazy) = self.lazy[map_idx].as_mut() {
+            lazy.model.set(cell, 1);
+        }
+        if self.mem_tracing() {
+            // A traced run that fixes an entry cell is not a run from its
+            // recorded entry state: the cell's value is recorded undetermined.
+            self.mem_undetermined += 1;
+            let owner = self.map_owner[map_idx];
+            self.trace
+                .record_mem_cell(MemCellKind::Undetermined, owner, self.pc, cell, value);
+        }
+        value
+    }
+
+    /// The value entry cell `(origin, cell)` is fixed at: the value it was
+    /// fixed at before, else the interpreter's byte-level load of
+    /// `bit_width` from the origin's entry image (recorded in
+    /// `entry_cells_fixed`).
+    fn fix_entry_cell(&mut self, origin: usize, cell: i64, bit_width: u8) -> i64 {
+        if let Some(&value) = self.entry_fixed.get(&(origin, cell)) {
+            return value;
+        }
+        let image = &self.entry_images[&origin];
+        let ew = image.element_bit_width;
+        let bw = if bit_width == 0 { ew } else { bit_width };
+        let value = if bw <= ew {
+            let raw = image.get(cell);
+            if bw < ew {
+                raw & ((1i64 << bw) - 1)
+            } else {
+                raw
+            }
+        } else {
+            image.load_wide(cell, (bw / ew) as u32, ew as u32)
+        };
+        self.entry_fixed.insert((origin, cell), value);
+        self.entry_cells_fixed
+            .push((self.map_owner[origin], cell, bw, value));
+        value
+    }
+
+    /// Model memory: cells `start..start + len` of map `map_idx` are model
+    /// cells (the run wrote them).
+    fn model_mark(&mut self, map_idx: usize, start: i64, len: i64) {
+        if let Some(Some(lazy)) = self.lazy.get_mut(map_idx) {
+            if len == 1 {
+                lazy.model.set(start, 1);
+            } else if len > 0 {
+                lazy.model.fill_range(start, len, 1);
+            }
+        }
+    }
+
+    /// Model memory: fix every entry cell of `start..start + len` of map
+    /// `map_idx` at the element width (a memcpy source: the copy reads each
+    /// cell as one element).
+    fn model_fix_range(&mut self, map_idx: usize, start: i64, len: i64) {
+        let origin = match self.lazy.get(map_idx) {
+            Some(Some(lazy)) => lazy.origin,
+            _ => return,
+        };
+        for i in 0..len.max(0) {
+            let cell = self.memory_maps[map_idx].cell_address(start.wrapping_add(i));
+            let is_model = self.lazy[map_idx]
+                .as_ref()
+                .map(|lazy| lazy.is_model(cell))
+                .unwrap_or(true);
+            if is_model {
+                continue;
+            }
+            let value = self.fix_entry_cell(origin, cell, 0);
+            self.memory_maps[map_idx].set(cell, value);
+            if let Some(lazy) = self.lazy[map_idx].as_mut() {
+                lazy.model.set(cell, 1);
+            }
+        }
+    }
+
+    /// Model memory: a preserve-merge copies the cells of map `src_idx` the
+    /// predicate `keep` selects into map `dst_idx`.  The copied cells take
+    /// the source's cell kinds: with one origin, a source entry cell stays
+    /// that entry cell; a cleared destination adopts the source's origin
+    /// (its own cells so far are model cells); across two origins, every
+    /// copied entry cell is first fixed at the element width.
+    fn model_preserve(&mut self, dst_idx: usize, src_idx: usize, keep: impl Fn(i64) -> bool) {
+        if !self.model_memory || dst_idx == src_idx {
+            return;
+        }
+        let src = self.lazy.get(src_idx).cloned().flatten();
+        let dst_origin = self.lazy.get(dst_idx).cloned().flatten().map(|l| l.origin);
+        match (src, dst_origin) {
+            (None, None) => {}
+            (None, Some(_)) => {
+                // every source cell is a model cell
+                let cells: Vec<i64> = self.memory_maps[src_idx]
+                    .iter_init()
+                    .map(|(a, _)| a)
+                    .filter(|a| keep(*a))
+                    .collect();
+                for cell in cells {
+                    self.model_mark(dst_idx, cell, 1);
+                }
+            }
+            (Some(src_lazy), None) => {
+                let mut adopted = LazyMap::new(
+                    src_lazy.origin,
+                    self.memory_maps[dst_idx].index_bit_width,
+                );
+                let own: Vec<i64> = self.memory_maps[dst_idx]
+                    .iter_init()
+                    .map(|(a, _)| a)
+                    .collect();
+                adopted.model = src_lazy.model.copy_with_name(String::new());
+                for cell in own {
+                    if !keep(cell) {
+                        adopted.model.set(cell, 1);
+                    }
+                }
+                self.lazy[dst_idx] = Some(adopted);
+            }
+            (Some(src_lazy), Some(origin)) if origin == src_lazy.origin => {
+                let dst_model: Vec<i64> = self.lazy[dst_idx]
+                    .as_ref()
+                    .map(|l| l.model.iter_init().map(|(a, _)| a).filter(|a| keep(*a)).collect())
+                    .unwrap_or_default();
+                let src_model: Vec<i64> = src_lazy
+                    .model
+                    .iter_init()
+                    .map(|(a, _)| a)
+                    .filter(|a| keep(*a))
+                    .collect();
+                if let Some(lazy) = self.lazy[dst_idx].as_mut() {
+                    for cell in dst_model {
+                        lazy.model.remove(cell);
+                    }
+                    for cell in src_model {
+                        lazy.model.set(cell, 1);
+                    }
+                }
+            }
+            (Some(_), Some(_)) => {
+                let cells: Vec<i64> = self.memory_maps[src_idx]
+                    .iter_init()
+                    .map(|(a, _)| a)
+                    .filter(|a| keep(*a))
+                    .collect();
+                for &cell in &cells {
+                    self.model_fix_range(src_idx, cell, 1);
+                }
+                for cell in cells {
+                    self.model_mark(dst_idx, cell, 1);
+                }
+            }
+        }
+    }
+
+    /// The element width the memory-state trace declares for `map`: a
+    /// model-memory cell holds any i64 (64), so a reader's replay of the
+    /// records masks nothing.
+    #[inline]
+    fn traced_element_bits(&self, map: &MemoryMap) -> u8 {
+        if self.model_memory {
+            64
+        } else {
+            map.element_bit_width
+        }
     }
 
     /// Make this an audit run (call after the inputs are installed, before
@@ -451,6 +785,8 @@ impl VM {
             Vec::new()
         };
         self.entry_reads.clear();
+        self.entry_reads_unrepresentable.clear();
+        self.verifier_assume_unknowns.clear();
         self.mem_folds.clear();
         self.mem_folds_truncated = false;
         self.fold_cells.clear();
@@ -479,9 +815,13 @@ impl VM {
             if let Some(touch) = self.entry_touch.get_mut(vid) {
                 if *touch == 0 {
                     *touch = 1;
-                    if let Value::Scalar(v) = &self.vars[vid] {
-                        let v = *v;
-                        self.entry_reads.push((vid as VarId, v));
+                    match &self.vars[vid] {
+                        Value::Scalar(v) => {
+                            let v = *v;
+                            self.entry_reads.push((vid as VarId, v));
+                        }
+                        Value::Big(_) => self.entry_reads_unrepresentable.push(vid as VarId),
+                        Value::Map(_) => {}
                     }
                 }
             }
@@ -687,6 +1027,17 @@ impl VM {
             }
         };
         if holds {
+            if self.model_semantics {
+                // The run relies on these stand-ins satisfying the
+                // assumption: a later false verifier assumption cannot give
+                // them other values (G5b).  An assignment or havoc frees
+                // them again (`note_assigned`).
+                for &vid in &vars {
+                    if self.free.get(vid as usize).copied().unwrap_or(false) {
+                        self.free_read[vid as usize] = true;
+                    }
+                }
+            }
             return Ok(());
         }
         let free: Vec<VarId> = vars
@@ -704,6 +1055,9 @@ impl VM {
         }
         for vid in free {
             self.constrained[vid as usize] = true;
+            if self.audit {
+                self.verifier_assume_unknowns.push((vid, self.pc));
+            }
             if !self.no_trace {
                 self.trace.record_unknown_write(
                     vid,
@@ -838,10 +1192,19 @@ impl VM {
     /// relation (`var_to_map`, `map_owner`, `vars`).  A map created after the
     /// entry snapshot is declared (`D`) in the memory-state trace here; maps
     /// existing at the snapshot are declared by `seed_initial_trace`.
-    pub fn push_memory_map(&mut self, var_id: VarId, map: MemoryMap) -> usize {
+    pub fn push_memory_map(&mut self, var_id: VarId, mut map: MemoryMap) -> usize {
+        if self.model_memory {
+            map.unmask_elements();
+        }
         let idx = self.memory_maps.len();
-        let (index_bw, element_bw) = (map.index_bit_width, map.element_bit_width);
+        let (index_bw, element_bw) = (map.index_bit_width, self.traced_element_bits(&map));
         self.memory_maps.push(map);
+        if self.model_memory {
+            // A map created during the run: every cell is a model cell
+            // (a copy takes its source's kinds, `set_eval_result`).
+            self.lazy.resize(idx, None);
+            self.lazy.push(None);
+        }
         self.map_owner.push(var_id);
         self.var_to_map.insert(var_id, idx);
         self.vars[var_id as usize] = Value::Map(idx);
@@ -888,6 +1251,7 @@ impl VM {
             let (kind, recorded) = if exact && cell == value {
                 (MemCellKind::Write, value)
             } else {
+                self.mem_undetermined += 1;
                 (MemCellKind::Undetermined, cell)
             };
             self.trace
@@ -923,7 +1287,11 @@ impl VM {
         }
         let owner = self.map_owner[map_idx];
         let ew = self.memory_maps[map_idx].element_bit_width;
-        let count: i64 = if bw <= ew { 1 } else { (bw / ew) as i64 };
+        let count: i64 = if bw <= ew || self.model_memory {
+            1
+        } else {
+            (bw / ew) as i64
+        };
         for i in 0..count {
             let map = &self.memory_maps[map_idx];
             let address = map.cell_address(index.wrapping_add(i));
@@ -944,13 +1312,16 @@ impl VM {
                     self.trace
                         .record_mem_cell(MemCellKind::Write, owner, self.pc, address, v)
                 }
-                None => self.trace.record_mem_cell(
-                    MemCellKind::Undetermined,
-                    owner,
-                    self.pc,
-                    address,
-                    cell,
-                ),
+                None => {
+                    self.mem_undetermined += 1;
+                    self.trace.record_mem_cell(
+                        MemCellKind::Undetermined,
+                        owner,
+                        self.pc,
+                        address,
+                        cell,
+                    )
+                }
             }
         }
     }
@@ -1096,14 +1467,18 @@ impl VM {
                 let owner = self.map_owner[map_idx];
                 let map = &self.memory_maps[map_idx];
                 let (index_bw, element_bw) = (map.index_bit_width, map.element_bit_width);
+                let traced_bw = self.traced_element_bits(map);
                 let mut cells: Vec<(i64, i64)> = map.iter_init().collect();
                 cells.sort_unstable();
                 self.trace
-                    .record_mem_declare(owner, 0, entry_block_id, index_bw, element_bw);
+                    .record_mem_declare(owner, 0, entry_block_id, index_bw, traced_bw);
                 for (address, cell) in cells {
                     let shape = self.entry_cells.get(&(map_idx, address)).copied();
                     let program_value = match (shape, mode) {
                         (None, _) => Some(cell),
+                        // Model memory: an entry cell holds exactly this
+                        // (unmasked) value, a load reads this one cell.
+                        (Some(_), SemanticsMode::Int) if self.model_memory => Some(cell),
                         (Some(EntryCell::Masked), _) => None,
                         (Some(_), SemanticsMode::Bv) => Some(cell),
                         (Some(EntryCell::Piece), SemanticsMode::Int) => None,
@@ -1123,13 +1498,16 @@ impl VM {
                             self.trace
                                 .record_mem_cell(MemCellKind::Entry, owner, 0, address, value)
                         }
-                        None => self.trace.record_mem_cell(
-                            MemCellKind::Undetermined,
-                            owner,
-                            0,
-                            address,
-                            cell,
-                        ),
+                        None => {
+                            self.mem_undetermined += 1;
+                            self.trace.record_mem_cell(
+                                MemCellKind::Undetermined,
+                                owner,
+                                0,
+                                address,
+                                cell,
+                            )
+                        }
                     }
                 }
             }
@@ -1265,6 +1643,10 @@ impl VM {
         if let Some(&map_idx) = self.var_to_map.get(&var_id) {
             self.memory_maps[map_idx].clear();
             self.trace_mem_clear(map_idx);
+            // Model memory: a havocked map's cells are the run's choice (0).
+            if let Some(lazy) = self.lazy.get_mut(map_idx) {
+                *lazy = None;
+            }
         } else {
             // Do not route this through set_scalar: clearing $CurrAddr's
             // materialized slot must not reset the separate allocation cursor.
@@ -1306,6 +1688,11 @@ impl VM {
             } else {
                 (dst, src)
             };
+            if self.model_memory {
+                self.model_fix_range(map_idx, src_base, len);
+                let start = self.memory_maps[map_idx].cell_address(dst_base);
+                self.model_mark(map_idx, start, len);
+            }
             self.memory_maps[map_idx].move_range(src_base, dst_base, len);
             // `move_range` is a no-op when either range end overflows.
             if src_base.checked_add(len).is_some() && dst_base.checked_add(len).is_some() {
@@ -1591,6 +1978,9 @@ impl VM {
                     });
                     self.memory_maps[map_idx].clear();
                     self.trace_mem_clear(map_idx);
+                    if let Some(lazy) = self.lazy.get_mut(map_idx) {
+                        *lazy = None;
+                    }
                 }
             }
             Stmt::LoopHeaderSnap { live_vars } => {
@@ -1743,6 +2133,14 @@ impl VM {
                     let n = data.len() as i64;
                     self.audit_written_cells(m0_idx, buf_ptr, n);
                     self.audit_written_cells(m0s_idx, buf_ptr_shadow, n);
+                    if self.model_memory {
+                        for i in 0..n {
+                            let a = self.memory_maps[m0_idx].cell_address(buf_ptr + i);
+                            let b = self.memory_maps[m0s_idx].cell_address(buf_ptr_shadow + i);
+                            self.model_mark(m0_idx, a, 1);
+                            self.model_mark(m0s_idx, b, 1);
+                        }
+                    }
                     self.trace_mem_element_writes(m0_idx, buf_ptr, n, true, |i| {
                         data[i as usize] as i64
                     });
@@ -1822,6 +2220,10 @@ impl VM {
                 let exact = self.mem_big_folds == folds;
                 self.audit_written_cells(map_idx, dst_val, len_val);
                 self.memory_maps[map_idx].fill_range(dst_val, len_val, val_val);
+                if self.model_memory && len_val > 0 {
+                    let start = self.memory_maps[map_idx].cell_address(dst_val);
+                    self.model_mark(map_idx, start, len_val);
+                }
                 self.trace_mem_element_writes(map_idx, dst_val, len_val, exact, |_| val_val);
             }
             Stmt::QuantMemsetPreserveLt { m_ret, m_src, dst } => {
@@ -1833,6 +2235,7 @@ impl VM {
                 // for every exact address outside it: a fold's renaming of
                 // cells is carried along (not a write of a renamed cell).
                 if src_idx != dst_idx {
+                    self.model_preserve(dst_idx, src_idx, |a| a < dst_val);
                     let changed = self.initialized_cells_where(src_idx, |a| a < dst_val);
                     let (dst_map, src_map) = two_maps(&mut self.memory_maps, dst_idx, src_idx);
                     dst_map.merge_below(src_map, dst_val);
@@ -1852,6 +2255,7 @@ impl VM {
                 let boundary = dst_val + len_val;
                 // See the `< dst` half: the copy carries a fold's renaming.
                 if src_idx != dst_idx {
+                    self.model_preserve(dst_idx, src_idx, |a| a >= boundary);
                     let changed = self.initialized_cells_where(src_idx, |a| a >= boundary);
                     let (dst_map, src_map) = two_maps(&mut self.memory_maps, dst_idx, src_idx);
                     dst_map.merge_from(src_map, boundary);
@@ -1871,6 +2275,12 @@ impl VM {
                 let src_val = self.get_scalar_mem(*src, FoldCtx::copy_source(src_idx));
                 let len_val = self.get_scalar_mem(*len, FoldCtx::length());
                 self.audit_written_cells(dst_idx, dst_val, len_val);
+                if self.model_memory && len_val > 0 {
+                    // the copy reads each source cell as one element
+                    self.model_fix_range(src_idx, src_val, len_val);
+                    let start = self.memory_maps[dst_idx].cell_address(dst_val);
+                    self.model_mark(dst_idx, start, len_val);
+                }
                 if src_idx == dst_idx {
                     self.memory_maps[dst_idx].move_range_all_init(src_val, dst_val, len_val);
                 } else {
@@ -1888,6 +2298,7 @@ impl VM {
                 // for every exact address outside it: a fold's renaming of
                 // cells is carried along (not a write of a renamed cell).
                 if src_idx != dst_idx {
+                    self.model_preserve(dst_idx, src_idx, |a| a < dst_val);
                     let changed = self.initialized_cells_where(src_idx, |a| a < dst_val);
                     let (dst_map, src_map) = two_maps(&mut self.memory_maps, dst_idx, src_idx);
                     dst_map.merge_below(src_map, dst_val);
@@ -1907,6 +2318,7 @@ impl VM {
                 let boundary = dst_val + len_val;
                 // See the `< dst` half: the copy carries a fold's renaming.
                 if src_idx != dst_idx {
+                    self.model_preserve(dst_idx, src_idx, |a| a >= boundary);
                     let changed = self.initialized_cells_where(src_idx, |a| a >= boundary);
                     let (dst_map, src_map) = two_maps(&mut self.memory_maps, dst_idx, src_idx);
                     dst_map.merge_from(src_map, boundary);
@@ -1959,6 +2371,15 @@ impl VM {
     ) {
         let ew = self.memory_maps[map_idx].element_bit_width;
         let bw = if bit_width == 0 { ew } else { bit_width };
+        if self.model_memory {
+            // The model's `M[p := v]`: one cell, the value as is.
+            self.audit_written_cells(map_idx, index, 1);
+            self.memory_maps[map_idx].set(index, value);
+            let cell = self.memory_maps[map_idx].cell_address(index);
+            self.model_mark(map_idx, cell, 1);
+            self.trace_mem_store(map_idx, index, ew, value, exact, mode);
+            return;
+        }
         self.audit_written_cells(map_idx, index, if bw <= ew { 1 } else { (bw / ew) as i64 });
         if bw <= ew {
             // Single cell. bw == ew is the common byte store; bw < ew is a
@@ -2061,6 +2482,11 @@ impl VM {
                         let src = &self.memory_maps[map_idx];
                         let copied = src.copy_with_name(new_name);
                         self.memory_maps[existing_idx] = copied;
+                        if self.model_memory {
+                            // the copy's cells are the source's cells
+                            let kinds = self.lazy.get(map_idx).cloned().flatten();
+                            self.lazy[existing_idx] = kinds;
+                        }
                         self.trace_mem_copy(var_id, map_idx);
                     }
                     // If same index, the map was modified in-place
@@ -2069,7 +2495,11 @@ impl VM {
                     let new_name = self.var_names[vid].to_string();
                     let src = &self.memory_maps[map_idx];
                     let copied = src.copy_with_name(new_name);
-                    self.push_memory_map(var_id, copied);
+                    let new_idx = self.push_memory_map(var_id, copied);
+                    if self.model_memory {
+                        let kinds = self.lazy.get(map_idx).cloned().flatten();
+                        self.lazy[new_idx] = kinds;
+                    }
                     self.trace_mem_copy(var_id, map_idx);
                 }
             }
@@ -2465,7 +2895,12 @@ impl VM {
                     _ => panic!("load: expected map"),
                 };
                 let ew = self.memory_maps[map_idx].element_bit_width;
-                let bw = if *bit_width == 0 { ew } else { *bit_width };
+                let bw = if *bit_width == 0 || self.model_memory {
+                    // Model memory: the model's `M[p]` is one cell, unmasked.
+                    ew
+                } else {
+                    *bit_width
+                };
                 let cells = if bw <= ew { 1 } else { (bw / ew) as i64 };
                 let idx_val = self.eval_mem_i64(
                     index,
@@ -2475,6 +2910,12 @@ impl VM {
                         ..FoldCtx::read_address(map_idx)
                     },
                 );
+                if self.model_memory {
+                    // The model's `M[p]`: one cell (an entry cell is fixed
+                    // at its first load, `model_load`).
+                    let cell = self.memory_maps[map_idx].cell_address(idx_val);
+                    return EvalResult::Scalar(self.model_load(map_idx, cell, *bit_width));
+                }
                 if bw <= ew {
                     // Single cell; mask to bw bits for a sub-element load ($load.i1).
                     let raw = self.memory_maps[map_idx].get(idx_val);
@@ -2502,7 +2943,16 @@ impl VM {
                 let v = self.eval_bool(inner, program);
                 EvalResult::Bool(!v)
             }
-            Expr::IsExternal => EvalResult::Scalar(0),
+            Expr::IsExternal => {
+                // `$isExternal(p)`: 0 here, `true` in the verifier's encoding,
+                // `p < $EXTERNS_BOTTOM` in Boogie.  Counted (outside a
+                // verifier assumption's own evaluation, which never reaches
+                // it: such an assume is unevaluated, `normalize_is_external_assumes`).
+                if !self.evaluating_verifier_assume {
+                    self.unmodelled_evals[0] += 1;
+                }
+                EvalResult::Scalar(0)
+            }
         }
     }
 
@@ -4149,6 +4599,335 @@ mod tests {
         assert!(matches!(status, ExecutionStatus::Completed), "{:?}", status);
         assert_eq!(vm.entry_reads, vec![(2, 5)]);
         assert_eq!(vm.effect_calls, [0, 0, 1, 0]);
+    }
+
+    fn load_into(lhs: VarId, map: VarId, index: i64, bit_width: u8) -> Stmt {
+        Stmt::Assign1 {
+            lhs,
+            rhs: Expr::Load {
+                bit_width,
+                map: Box::new(Expr::Var(map)),
+                index: Box::new(Expr::Const(index)),
+            },
+        }
+    }
+
+    #[test]
+    fn model_memory_stores_and_loads_one_unmasked_cell() {
+        // fail-before (interpreter memory): `$store.i8(M, 0, 300)` held 44
+        // and `$store.i32(M, 8, v)` split v over cells 8..11, so the loads
+        // read 44 and the byte at 9 read 3; the integer model reads 300 at 0,
+        // v at 8 and the old 0 at 9.
+        let body = vec![
+            Stmt::Assign1 {
+                lhs: 0,
+                rhs: store(0, 0, 300, 8),
+            },
+            Stmt::Assign1 {
+                lhs: 0,
+                rhs: store(0, 8, 0x0102_0304, 32),
+            },
+            load_into(4, 0, 0, 8),
+            load_into(5, 0, 8, 32),
+            load_into(3, 0, 9, 8),
+        ];
+        let (mut vm, status) = run_audit_program(body.clone(), |vm| {
+            vm.set_model_semantics(true, SemanticsMode::Int)
+        });
+        assert!(matches!(status, ExecutionStatus::Completed), "{:?}", status);
+        assert!(vm.is_model_memory());
+        assert_eq!(
+            (vm.get_scalar(4), vm.get_scalar(5), vm.get_scalar(3)),
+            (300, 0x0102_0304, 0)
+        );
+        // Interpreter memory, for contrast.
+        let (mut vm, _) = run_audit_program(body, |_| {});
+        assert!(!vm.is_model_memory());
+        assert_eq!(
+            (vm.get_scalar(4), vm.get_scalar(5), vm.get_scalar(3)),
+            (44, 0x0102_0304, 3)
+        );
+    }
+
+    #[test]
+    fn model_memory_records_every_store_as_its_program_value() {
+        let body = vec![
+            Stmt::Assign1 {
+                lhs: 0,
+                rhs: store(0, 0, -1, 32),
+            },
+            Stmt::Assign1 {
+                lhs: 0,
+                rhs: store(0, 16, 1 << 20, 16),
+            },
+        ];
+        let (vm, records) = run_memory_program(body.clone(), SemanticsMode::Int, |vm| {
+            vm.set_model_semantics(true, SemanticsMode::Int)
+        });
+        assert_eq!(cell_records(&records, 10), vec![(b'M', 0, 0, -1)]);
+        assert_eq!(cell_records(&records, 11), vec![(b'M', 0, 16, 1 << 20)]);
+        assert_eq!(vm.mem_undetermined, 0);
+        assert_replay_matches_vm(&vm, &replay_memory_records(&records));
+        // The interpreter's byte-level memory records them undetermined.
+        let (vm, _) = run_memory_program(body, SemanticsMode::Int, |_| {});
+        assert!(vm.mem_undetermined > 0);
+    }
+
+    #[test]
+    fn model_memory_is_the_bit_vector_prelude_in_the_bit_vector_encoding() {
+        let body = vec![Stmt::Assign1 {
+            lhs: 0,
+            rhs: store(0, 20, 0x0403_0201, 32),
+        }];
+        let (vm, records) = run_memory_program(body, SemanticsMode::Bv, |vm| {
+            vm.set_model_semantics(true, SemanticsMode::Bv)
+        });
+        assert!(!vm.is_model_memory());
+        assert_eq!(cell_records(&records, 10).len(), 4);
+    }
+
+    // ---- model semantics (root-refutation confirmation runs) -----------
+
+    /// C-layout entry bytes of `$M`: an 8-byte little-endian pointer
+    /// 0x11223344 at 0..8 and the byte 0x99 at 8.
+    fn install_pointer_bytes(vm: &mut VM) {
+        for (i, byte) in [0x44, 0x33, 0x22, 0x11, 0, 0, 0, 0, 0x99].iter().enumerate() {
+            vm.memory_maps[0].set(i as i64, *byte);
+        }
+    }
+
+    fn model_entry(overlay: Vec<(VarId, i64, i64)>) -> impl FnOnce(&mut VM) {
+        move |vm: &mut VM| {
+            vm.set_model_semantics(true, SemanticsMode::Int);
+            install_pointer_bytes(vm);
+            vm.begin_model_semantics(&overlay).unwrap();
+        }
+    }
+
+    #[test]
+    fn model_semantics_lazy_entry_cell_reads_the_interpreter_value_at_load_width() {
+        // fail-before (model memory with per-byte entry cells): the
+        // `$load.ref` of the pointer field read one byte, 0x44 (N3).
+        let body = vec![
+            load_into(2, 0, 0, 64),
+            load_into(3, 0, 1, 8),
+            load_into(4, 0, 0, 8),
+        ];
+        let (mut vm, status) = run_audit_program(body, model_entry(vec![]));
+        assert!(matches!(status, ExecutionStatus::Completed), "{:?}", status);
+        assert_eq!(vm.get_scalar(2), 0x1122_3344);
+        assert_eq!(vm.get_scalar(3), 0x33);
+        // cell 0 is a model cell now: a byte load reads the fixed cell
+        assert_eq!(vm.get_scalar(4), 0x1122_3344);
+        assert_eq!(
+            vm.entry_cells_fixed,
+            vec![(0, 0, 64, 0x1122_3344), (0, 1, 8, 0x33)]
+        );
+    }
+
+    #[test]
+    fn model_semantics_a_store_is_one_cell_and_a_load_reads_it_not_the_image() {
+        let body = vec![
+            Stmt::Assign1 {
+                lhs: 0,
+                rhs: store(0, 0, 0x7777_0000_1111, 64),
+            },
+            load_into(2, 0, 0, 8),
+            load_into(3, 0, 1, 8),
+        ];
+        let (mut vm, status) = run_audit_program(body, model_entry(vec![]));
+        assert!(matches!(status, ExecutionStatus::Completed), "{:?}", status);
+        assert_eq!(vm.get_scalar(2), 0x7777_0000_1111);
+        // the wide store wrote one cell: cell 1 is still its entry byte
+        assert_eq!(vm.get_scalar(3), 0x33);
+        assert_eq!(vm.entry_cells_fixed, vec![(0, 1, 8, 0x33)]);
+    }
+
+    #[test]
+    fn model_semantics_entry_overlay_fixes_nothing_and_reads_the_same_values() {
+        let body = vec![load_into(2, 0, 0, 64), load_into(3, 0, 1, 8)];
+        let (mut first, _) = run_audit_program(body.clone(), model_entry(vec![]));
+        let overlay: Vec<(VarId, i64, i64)> = first
+            .entry_cells_fixed
+            .iter()
+            .map(|(vid, cell, _width, value)| (*vid, *cell, *value))
+            .collect();
+        let (mut again, status) = run_audit_program(body, model_entry(overlay));
+        assert!(matches!(status, ExecutionStatus::Completed), "{:?}", status);
+        assert!(again.entry_cells_fixed.is_empty());
+        assert_eq!(
+            (again.get_scalar(2), again.get_scalar(3)),
+            (first.get_scalar(2), first.get_scalar(3))
+        );
+    }
+
+    #[test]
+    fn model_semantics_a_memset_keeps_the_entry_cells_it_preserves() {
+        // `havoc $N; $N := memset($M, $d, $v, $l); $M := $N` (the inlined
+        // SMACK memset), then a pointer load outside the written region.
+        let body = vec![
+            Stmt::Havoc { vars: vec![1] },
+            Stmt::QuantMemsetWrite {
+                m_ret: 1,
+                dst: 2,
+                len: 3,
+                val: 4,
+            },
+            Stmt::QuantMemsetPreserveLt {
+                m_ret: 1,
+                m_src: 0,
+                dst: 2,
+            },
+            Stmt::QuantMemsetPreserveGe {
+                m_ret: 1,
+                m_src: 0,
+                dst: 2,
+                len: 3,
+            },
+            Stmt::Assign1 {
+                lhs: 0,
+                rhs: Expr::Var(1),
+            },
+            load_into(5, 0, 0, 64),
+            load_into(4, 0, 17, 8),
+        ];
+        let (mut vm, status) = run_audit_program(body, |vm: &mut VM| {
+            vm.set_model_semantics(true, SemanticsMode::Int);
+            install_pointer_bytes(vm);
+            vm.set_scalar(2, 16, true);
+            vm.set_scalar(3, 4, true);
+            vm.set_scalar(4, 9, true);
+            vm.begin_model_semantics(&[]).unwrap();
+        });
+        assert!(matches!(status, ExecutionStatus::Completed), "{:?}", status);
+        assert_eq!(vm.get_scalar(5), 0x1122_3344);
+        assert_eq!(vm.get_scalar(4), 9);
+        assert_eq!(vm.entry_cells_fixed, vec![(0, 0, 64, 0x1122_3344)]);
+    }
+
+    #[test]
+    fn model_semantics_a_memcpy_reads_its_source_cells_at_the_element_width() {
+        let body = vec![
+            Stmt::QuantMemcpyWrite {
+                m_ret: 1,
+                m_src: 0,
+                dst: 2,
+                src: 3,
+                len: 4,
+            },
+            load_into(5, 0, 0, 64),
+        ];
+        let (mut vm, status) = run_audit_program(body, |vm: &mut VM| {
+            vm.set_model_semantics(true, SemanticsMode::Int);
+            install_pointer_bytes(vm);
+            vm.set_scalar(2, 100, true);
+            vm.set_scalar(3, 0, true);
+            vm.set_scalar(4, 2, true);
+            vm.begin_model_semantics(&[]).unwrap();
+        });
+        assert!(matches!(status, ExecutionStatus::Completed), "{:?}", status);
+        // cell 0 was copied as one element: a later wide load reads that
+        // same cell (one value per entry cell)
+        assert_eq!(vm.get_scalar(5), 0x44);
+        assert_eq!(vm.memory_maps[1].get(100), 0x44);
+        assert_eq!(vm.memory_maps[1].get(101), 0x33);
+        assert_eq!(vm.entry_cells_fixed, vec![(0, 0, 8, 0x44), (0, 1, 8, 0x33)]);
+    }
+
+    #[test]
+    fn model_semantics_is_off_by_default_and_an_overlay_needs_it() {
+        let (mut vm, _) = run_audit_program(vec![load_into(2, 0, 0, 64)], |vm: &mut VM| {
+            install_pointer_bytes(vm);
+        });
+        assert!(!vm.is_model_semantics());
+        assert_eq!(vm.get_scalar(2), 0x1122_3344);
+        assert!(vm.entry_cells_fixed.is_empty());
+        let mut plain = VM::new_no_trace(&test_program());
+        assert!(plain.begin_model_semantics(&[(0, 0, 1)]).is_err());
+    }
+
+    /// `$p.pre` (var 2) is never assigned: a free variable.
+    fn run_g5b(body: Vec<Stmt>, model: bool) -> ExecutionStatus {
+        let program = verifier_assume_program(body);
+        let mut vm = VM::new_no_trace(&program);
+        vm.set_check_verifier_assumes(true);
+        vm.set_model_semantics(model, SemanticsMode::Int);
+        vm.set_scalar(0, 4, true);
+        vm.execute_with_limit(&program, 100)
+    }
+
+    fn assume_eq_const(vid: VarId, value: i64) -> Stmt {
+        Stmt::VerifierAssume {
+            expr: Some(eq(var(vid), Box::new(Expr::Const(value)))),
+        }
+    }
+
+    #[test]
+    fn model_semantics_a_true_verifier_assumption_pins_its_free_variables() {
+        // N1: `assume {:hhoudini} g == 0; assume {:hhoudini} g == 5` has no
+        // model execution; the second assumption used to "solve" g.
+        let body = vec![assume_eq_const(2, 0), assume_eq_const(2, 5)];
+        let status = run_g5b(body.clone(), true);
+        assert_eq!(reason(&status), Some(("verifier_assume", 12)));
+        // policy A: without model semantics the run is unchanged
+        let status = run_g5b(body, false);
+        assert!(matches!(status, ExecutionStatus::Completed), "{:?}", status);
+        // a havoc between the two frees g again
+        let status = run_g5b(
+            vec![
+                assume_eq_const(2, 0),
+                Stmt::Havoc { vars: vec![2] },
+                assume_eq_const(2, 5),
+            ],
+            true,
+        );
+        assert!(matches!(status, ExecutionStatus::Completed), "{:?}", status);
+    }
+
+    #[test]
+    fn every_run_counts_is_external_evaluations_outside_verifier_assumptions() {
+        let program = verifier_assume_program(vec![
+            Stmt::Assign1 {
+                lhs: 3,
+                rhs: Expr::IfThenElse {
+                    cond: Box::new(Expr::IsExternal),
+                    then_: Box::new(Expr::Const(1)),
+                    else_: Box::new(Expr::Const(0)),
+                },
+            },
+            Stmt::VerifierAssume {
+                expr: Some(eq(
+                    Box::new(Expr::IsExternal),
+                    Box::new(Expr::Const(0)),
+                )),
+            },
+        ]);
+        let mut vm = VM::new_no_trace(&program);
+        vm.set_check_verifier_assumes(true);
+        let status = vm.execute_with_limit(&program, 100);
+        assert!(matches!(status, ExecutionStatus::Completed), "{:?}", status);
+        assert_eq!(vm.unmodelled_evals, [1]);
+        // an assume over `$isExternal` lowers to an unevaluated one
+        let program = verifier_assume_program(vec![Stmt::VerifierAssume { expr: None }]);
+        let mut vm = VM::new_no_trace(&program);
+        vm.set_check_verifier_assumes(true);
+        let status = vm.execute_with_limit(&program, 100);
+        assert_eq!(reason(&status), Some(("verifier_assume_unevaluated", 11)));
+        assert_eq!(vm.unmodelled_evals, [0]);
+    }
+
+    #[test]
+    fn audit_lists_the_variables_a_false_verifier_assumption_made_unknown() {
+        let program = verifier_assume_program(vec![Stmt::VerifierAssume {
+            expr: Some(eq(var(2), var(1))),
+        }]);
+        let mut vm = VM::new_no_trace(&program);
+        vm.set_check_verifier_assumes(true);
+        vm.set_scalar(0, 4, true);
+        vm.set_audit(true);
+        let status = vm.execute_with_limit(&program, 100);
+        assert!(matches!(status, ExecutionStatus::Completed), "{:?}", status);
+        assert_eq!(vm.verifier_assume_unknowns, vec![(2, 11)]);
     }
 
     fn memset_into_n(dst: i64, len: i64) -> (Vec<Stmt>, impl FnOnce(&mut VM)) {

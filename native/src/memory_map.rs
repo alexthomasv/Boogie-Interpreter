@@ -170,6 +170,12 @@ impl MemoryMap {
         self.element_mask
     }
 
+    /// Store element values unmasked (the integer encoding's model memory,
+    /// `VM::set_model_memory`): an element holds any i64.
+    pub fn unmask_elements(&mut self) {
+        self.element_mask = -1;
+    }
+
     /// True iff no slot is initialized.
     pub fn is_init_empty(&self) -> bool {
         self.pages.values().all(|p| p.init.iter().all(|w| *w == 0))

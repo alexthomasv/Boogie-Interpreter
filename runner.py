@@ -51,7 +51,9 @@ def _normalize_engine_result(result: dict, *, input_name: str) -> dict:
         "status", "explored_blocks", "explored_edges", "trace_records", "memory_summary",
         "external_consumed", "exec_ns", "exec_ms", "blocks_explored",
         "block_sequence_len", "no_trace", "trace_big_skips",
-        "mem_big_folds", "effect_calls", "vars", "memory_map_count",
+        "mem_big_folds", "effect_calls", "unmodelled_evals",
+        "memory_semantics", "mem_undetermined",
+        "vars", "memory_map_count",
         "state_ns", "state_ms",
     }
     missing = required - result.keys()
@@ -889,7 +891,7 @@ def run_native(program, program_inputs, input_name, raw_log_path, *,
                return_memory_summary=True,
                quiet=True, max_steps=0, return_scalar_summary=False,
                return_raw_memory=False, check_verifier_assumes=False,
-               audit=False):
+               audit=False, model_semantics=False, entry_cells=None):
     """Run the current Rust interpreter with canonical ``ProgramInputs``.
 
     Returns ``explored_blocks`` by default. With ``return_status=True``, returns
@@ -902,8 +904,31 @@ def run_native(program, program_inputs, input_name, raw_log_path, *,
     ``mem_folds`` (each out-of-i64 value folded mod 2^64 at the memory
     interface, with its role, access, map and exact value; at most
     ``MEM_FOLD_LOG_CAP``), ``mem_folds_truncated``, ``mem_fold_conflicts``
-    (cells a folded read reached that the run also wrote) and ``entry_reads``
-    (each variable whose entry value the run read, with that value).
+    (cells a folded read reached that the run also wrote), ``entry_reads``
+    (each variable whose entry value the run read, with that value),
+    ``entry_reads_unrepresentable`` (variables whose entry value the run read
+    outside i64) and ``verifier_assume_unknowns`` (each variable a false
+    verifier assumption left unknown, with its pc).
+
+    ``model_semantics`` (root-refutation confirmation runs only) executes
+    the verifier's model: a verifier assumption that holds pins the free
+    variables it read (a later false one cannot give them other values), and
+    in the integer encoding memory is the model's -- a store is ``M[p := v]``
+    (one cell, the value unmasked, whatever the access width), a load is
+    ``M[p]``, and an entry cell is typed at its first load: it reads what the
+    interpreter's byte-level load of that width reads from the installed
+    input, and is that one cell from then on.  Such a result carries
+    ``entry_cells_fixed`` (``[map, address, width, value]`` of each entry cell
+    the run fixed).  ``entry_cells`` (``[(map, address, value)]``, model
+    semantics only) installs fixed entry cells before the entry state is
+    recorded: a traced re-run with a verdict run's fixed cells starts from
+    exactly the entry state that run executed from.  In the bit-vector
+    encoding only the pinning applies (the interpreter's byte-level memory
+    is that prelude's).  Every result carries ``memory_semantics`` (``model``
+    | ``interpreter`` | ``bit_vector``), ``mem_undetermined`` (memory-state
+    records whose cell does not hold the program value) and
+    ``unmodelled_evals`` (``is_external``: evaluations of ``$isExternal``,
+    which the interpreter reads as 0 and the verifier's encoding as true).
     """
     from interpreter.utils.inputs import ProgramInputs
 
@@ -960,6 +985,9 @@ def run_native(program, program_inputs, input_name, raw_log_path, *,
             return_block_sequence=False,
             check_verifier_assumes=check_verifier_assumes,
             audit=audit,
+            model_semantics=model_semantics,
+            entry_cells=(None if entry_cells is None else
+                         [(str(m), int(a), int(v)) for m, a, v in entry_cells]),
         )
     finally:
         for key, old in old_env.items():

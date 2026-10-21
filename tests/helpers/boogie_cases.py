@@ -59,7 +59,9 @@ def run_native_case(source: str, inputs: ProgramInputs | None = None,
                     input_name: str = "input_0",
                     return_scalar_summary: bool = False,
                     check_verifier_assumes: bool = False,
-                    audit: bool = False) -> dict:
+                    audit: bool = False,
+                    model_semantics: bool = False,
+                    entry_cells=None) -> dict:
     pytest.importorskip("swoosh_interp")
     with isolated_cwd(tmp_path):
         raw_log = Path("native.trace.raw.zst")
@@ -74,6 +76,8 @@ def run_native_case(source: str, inputs: ProgramInputs | None = None,
             return_scalar_summary=return_scalar_summary,
             check_verifier_assumes=check_verifier_assumes,
             audit=audit,
+            model_semantics=model_semantics,
+            entry_cells=entry_cells,
         )
 
 
