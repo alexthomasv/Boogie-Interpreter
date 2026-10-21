@@ -1036,6 +1036,106 @@ def _distinct_secret_twin(ctx, contract, entries, variant):
     return text
 
 
+class PrivateLaneVariant:
+    """``private_lane_variant``'s result: ``text`` (None when not drawn) and
+    ``reason`` (why not, else None)."""
+
+    __slots__ = ("text", "reason")
+
+    def __init__(self, text, reason):
+        self.text = text
+        self.reason = reason
+
+
+def private_lane_variant(program, input_text, base_digest, *, field_sizes=None):
+    """A deterministic private-lane variant of one existing program input.
+
+    The base lane is the input unchanged.  For every entry input a
+    ``private_in`` range names, an explicit ``.shadow`` lane is appended
+    whose private_in bytes (or private scalar) are drawn exactly as the
+    distinct-secret seeds draw theirs (``draw_distinct_bytes`` /
+    ``draw_distinct_scalar``), from a generator seeded by ``base_digest``
+    (the base input's materialized digest) and the parameter, each differing
+    from the base lane; every other byte and every other input stays the
+    base input's (the pipeline completes the other ``.shadow`` lanes as
+    copies).  The variant must classify ``entry_precondition``.
+
+    Returns ``PrivateLaneVariant(text, None)``, or ``(None, reason)`` when
+    the variant is not drawn: the lane contract is unresolved or names no
+    private input, a private input is not one buffer or one scalar (or its
+    range runs past it), the base input already has every private lane
+    distinct, or the variant does not satisfy the entry precondition (the
+    base input differs between lanes outside private_in).  Used only by the
+    root input screen; a variant is never added to the input corpus.
+    """
+    from interpreter.utils.input_parser import parse_input_text
+
+    contract = entry_lane_contract(program)
+    if not contract.self_composed:
+        return PrivateLaneVariant(None, "the program has one lane")
+    if contract.unresolved:
+        return PrivateLaneVariant(
+            None, "the lane contract is unresolved: "
+            + "; ".join(contract.unresolved)[:300])
+    if not contract.private_regions:
+        return PrivateLaneVariant(None, "the program declares no private_in input")
+    try:
+        parsed = parse_input_text(input_text, field_sizes=field_sizes)
+    except Exception as exc:
+        return PrivateLaneVariant(None, f"the input does not parse: {exc}"[:300])
+    completed = complete_shadow_lanes(contract.shadow_params, parsed)
+    if classify_entry_lanes(contract, completed).relation == ENTRY_LANE_PRECONDITION:
+        return PrivateLaneVariant(
+            None, "the input's private lanes already differ everywhere private_in "
+            "says (its own execution is that lead)")
+    lines = []
+    for param in contract.private_params:
+        base = parsed.variables.get(param)
+        if base is None:
+            return PrivateLaneVariant(None, f"the input does not name {param}")
+        regions = contract.regions_for(param)
+        digest = hashlib.sha256(
+            f"private-lane-variant:{base_digest}:{param}".encode()).hexdigest()
+        rng = random.Random(int(digest[:16], 16))
+        kinds = {region.kind for region in regions}
+        if kinds == {"scalar"} and len(regions) == 1 and base.value is not None:
+            value = int(base.value)
+            if not scalar_in_declared_domain(value, regions[0].bits):
+                return PrivateLaneVariant(
+                    None, f"{param}'s base value is outside its declared type")
+            shadow = draw_distinct_scalar(value, rng, bits=regions[0].bits)
+            lines.append(f"long {param}{SHADOW_SUFFIX} = {shadow};")
+        elif kinds == {"buffer"} and len(base.buffers or ()) == 1:
+            data = _buffer_bytes(base.buffers[0])
+            if data is None:
+                return PrivateLaneVariant(None, f"{param}'s buffer is unreadable")
+            private = set()
+            for region in regions:
+                end = region.offset + region.byte_size
+                if end > len(data):
+                    return PrivateLaneVariant(
+                        None, f"{param}'s private_in range runs past the input")
+                private.update(range(region.offset, end))
+            drawn = draw_distinct_bytes(data, private, rng)
+            lines.append(f"unsigned char {param}{SHADOW_SUFFIX}[{len(drawn)}] = "
+                         f'bytes("0x{drawn.hex()}", {len(drawn)});')
+        else:
+            return PrivateLaneVariant(
+                None, f"{param} is not one buffer or one scalar")
+    text = (input_text.rstrip("\n") + "\n\n"
+            "// private-lane variant (root input screen): each private_in byte "
+            f"of the shadow lane drawn unequal to the base lane, seed {base_digest}\n"
+            + "".join(f"// @private\n{line}\n" for line in lines))
+    variant = complete_shadow_lanes(
+        contract.shadow_params, parse_input_text(text, field_sizes=field_sizes))
+    relation = classify_entry_lanes(contract, variant)
+    if relation.relation != ENTRY_LANE_PRECONDITION:
+        return PrivateLaneVariant(
+            None, "the variant does not satisfy the entry precondition: "
+            + str(relation.detail)[:300])
+    return PrivateLaneVariant(text, None)
+
+
 def generate_c_template(pkg_path):
     """Generate a C-style .input template from a compiled package.
 
