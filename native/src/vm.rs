@@ -2265,7 +2265,7 @@ impl VM {
                 let dst_idx = self.get_map_idx(*m_ret);
                 let dst_val = self.get_scalar_mem(*dst, FoldCtx::bound(dst_idx));
                 let len_val = self.get_scalar_mem(*len, FoldCtx::length());
-                let boundary = dst_val + len_val;
+                let boundary = preserve_ge_boundary(dst_val, len_val);
                 // See the `< dst` half: the copy carries a fold's renaming.
                 if src_idx != dst_idx {
                     self.model_preserve(dst_idx, src_idx, |a| a >= boundary);
@@ -2328,7 +2328,7 @@ impl VM {
                 let dst_idx = self.get_map_idx(*m_ret);
                 let dst_val = self.get_scalar_mem(*dst, FoldCtx::bound(dst_idx));
                 let len_val = self.get_scalar_mem(*len, FoldCtx::length());
-                let boundary = dst_val + len_val;
+                let boundary = preserve_ge_boundary(dst_val, len_val);
                 // See the `< dst` half: the copy carries a fold's renaming.
                 if src_idx != dst_idx {
                     self.model_preserve(dst_idx, src_idx, |a| a >= boundary);
@@ -3356,6 +3356,23 @@ fn two_maps(maps: &mut [MemoryMap], dst: usize, src: usize) -> (&mut MemoryMap, 
         let (lo, hi) = maps.split_at_mut(dst);
         (&mut hi[0], &lo[src])
     }
+}
+
+/// The first address the `dst + len <= x` preserve half of SMACK's
+/// memset/memcpy contract copies from the destination memory.
+///
+/// The contract is three assumptions over the result map `M.ret`: in
+/// `[dst, dst + len)` the written cells, and `M.ret[x] == M.dst[x]` both for
+/// `x < dst` and for `dst + len <= x`.  For `len <= 0` the written range is
+/// empty and the two preserve ranges overlap on `[dst + len, dst)`, so the
+/// model's result is exactly the destination memory: nothing is written.
+/// The `< dst` half has already copied the overlap, so this half starts at
+/// `dst` and every cell is copied once (copying it again would record a
+/// second write of a cell the model only constrains).  For `len > 0` this is
+/// `dst + len`, unchanged.
+#[inline]
+pub(crate) fn preserve_ge_boundary(dst: i64, len: i64) -> i64 {
+    dst + len.max(0)
 }
 
 /// The bound variable (name, level) of the first `Expr::ForallRange` in
@@ -5294,5 +5311,114 @@ mod tests {
             Expr::Bool(true),
         )];
         let _ = run_audit_program(body, cells_from_d(40, vec![]));
+    }
+
+    // ---- memset/memcpy contracts with a nonpositive length ---------------
+    //
+    // `run_memory_program` variables: 0 `$M` (the destination memory and the
+    // copy source), 1 `$N` (the result map), 2 `$d`, 3 `$l`, 4 `$v` (memcpy:
+    // the source address; memset: the value).  pcs 10..12 assign `$d`, `$l`,
+    // `$v`; 13 is the written half, 14 `x < dst`, 15 `dst + len <= x`.
+
+    fn contract_body(memcpy: bool, dst: i64, len: i64, v: i64) -> Vec<Stmt> {
+        let mut body = vec![
+            Stmt::Assign1 { lhs: 2, rhs: Expr::Const(dst) },
+            Stmt::Assign1 { lhs: 3, rhs: Expr::Const(len) },
+            Stmt::Assign1 { lhs: 4, rhs: Expr::Const(v) },
+        ];
+        if memcpy {
+            body.push(Stmt::QuantMemcpyWrite { m_ret: 1, m_src: 0, dst: 2, src: 4, len: 3 });
+            body.push(Stmt::QuantMemcpyPreserveLt { m_ret: 1, m_src: 0, dst: 2 });
+            body.push(Stmt::QuantMemcpyPreserveGe { m_ret: 1, m_src: 0, dst: 2, len: 3 });
+        } else {
+            body.push(Stmt::QuantMemsetWrite { m_ret: 1, dst: 2, len: 3, val: 4 });
+            body.push(Stmt::QuantMemsetPreserveLt { m_ret: 1, m_src: 0, dst: 2 });
+            body.push(Stmt::QuantMemsetPreserveGe { m_ret: 1, m_src: 0, dst: 2, len: 3 });
+        }
+        body
+    }
+
+    /// `$M[a] = 10 + a` for every a in 0..16.
+    fn fill_m(vm: &mut VM) {
+        for a in 0..16 {
+            vm.memory_maps[0].set(a, 10 + a);
+        }
+    }
+
+    /// The cells of `$N` (var 1) the contract's three visits set, with how many
+    /// times each was set.
+    fn result_cell_sets(records: &[RawRecord]) -> FxHashMap<i64, usize> {
+        let mut counts: FxHashMap<i64, usize> = FxHashMap::default();
+        for pc in 13..=15 {
+            for (kind, var, address, _value) in cell_records(records, pc) {
+                if var == 1 && matches!(kind, b'M' | b'X' | b'Y') {
+                    *counts.entry(address).or_insert(0) += 1;
+                }
+            }
+        }
+        counts
+    }
+
+    fn n_cells(vm: &VM) -> Vec<(i64, i64)> {
+        let mut cells: Vec<(i64, i64)> = vm.memory_maps[1].iter_init().collect();
+        cells.sort_unstable();
+        cells
+    }
+
+    #[test]
+    fn a_contract_with_a_nonpositive_length_leaves_the_destination_memory() {
+        // fail-before: for len < 0 the `dst + len <= x` half copied
+        // [dst + len, dst) a second time (cells 6 and 7 set twice), a second
+        // write of cells the model only constrains
+        for memcpy in [true, false] {
+            for len in [0, -2, -5] {
+                let (vm, records) =
+                    run_memory_program(contract_body(memcpy, 8, len, 3), SemanticsMode::Int, fill_m);
+                let expected: Vec<(i64, i64)> = (0..16).map(|a| (a, 10 + a)).collect();
+                assert_eq!(n_cells(&vm), expected, "memcpy={} len={}", memcpy, len);
+                let counts = result_cell_sets(&records);
+                assert!(counts.values().all(|&n| n == 1), "memcpy={} len={} {:?}", memcpy, len, counts);
+                let mut set: Vec<i64> = counts.keys().copied().collect();
+                set.sort_unstable();
+                assert_eq!(set, (0..16).collect::<Vec<_>>(), "memcpy={} len={}", memcpy, len);
+                // nothing at the written half's visit
+                assert!(cell_records(&records, 13).iter().all(|r| r.1 != 1 || !matches!(r.0, b'M' | b'X' | b'Y')));
+                assert_replay_matches_vm(&vm, &replay_memory_records(&records));
+            }
+        }
+    }
+
+    #[test]
+    fn a_contract_with_a_positive_length_is_unchanged() {
+        // memcpy [8, 11) <- [6, 9) (overlapping source and destination
+        // addresses); memset [8, 11) := 3; every other cell from $M
+        for memcpy in [true, false] {
+            let (vm, records) =
+                run_memory_program(contract_body(memcpy, 8, 3, if memcpy { 6 } else { 3 }),
+                                   SemanticsMode::Int, fill_m);
+            let expected: Vec<(i64, i64)> = (0..16)
+                .map(|a| {
+                    let value = if (8..11).contains(&a) {
+                        if memcpy { 10 + (a - 2) } else { 3 }
+                    } else {
+                        10 + a
+                    };
+                    (a, value)
+                })
+                .collect();
+            assert_eq!(n_cells(&vm), expected, "memcpy={}", memcpy);
+            let counts = result_cell_sets(&records);
+            assert!(counts.values().all(|&n| n == 1), "memcpy={} {:?}", memcpy, counts);
+            assert_eq!(counts.len(), 16, "memcpy={}", memcpy);
+            assert_replay_matches_vm(&vm, &replay_memory_records(&records));
+        }
+    }
+
+    #[test]
+    fn the_preserve_boundary_is_dst_plus_a_positive_length_only() {
+        assert_eq!(preserve_ge_boundary(100, 4), 104);
+        assert_eq!(preserve_ge_boundary(100, 0), 100);
+        assert_eq!(preserve_ge_boundary(100, -2), 100);
+        assert_eq!(preserve_ge_boundary(-7, -1), -7);
     }
 }

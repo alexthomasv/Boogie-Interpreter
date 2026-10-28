@@ -1787,7 +1787,10 @@ impl<'a> Engine<'a> {
                 dst,
                 len,
             } => {
-                let boundary = self.vm.get_scalar_silent(*dst) + self.vm.get_scalar_silent(*len);
+                let boundary = crate::vm::preserve_ge_boundary(
+                    self.vm.get_scalar_silent(*dst),
+                    self.vm.get_scalar_silent(*len),
+                );
                 self.copy_filtered(*m_ret, *m_src, |addr, boundary| addr >= boundary, boundary);
             }
             Stmt::QuantMemcpyWrite {
@@ -1813,7 +1816,10 @@ impl<'a> Engine<'a> {
                 dst,
                 len,
             } => {
-                let boundary = self.vm.get_scalar_silent(*dst) + self.vm.get_scalar_silent(*len);
+                let boundary = crate::vm::preserve_ge_boundary(
+                    self.vm.get_scalar_silent(*dst),
+                    self.vm.get_scalar_silent(*len),
+                );
                 self.copy_filtered(*m_ret, *m_src, |addr, boundary| addr >= boundary, boundary);
             }
             Stmt::If {
