@@ -173,6 +173,21 @@ pub(crate) fn fold_expr(e: Expr, mode: SemanticsMode) -> Expr {
             map: Box::new(fold_expr(*map, mode)),
             index: Box::new(fold_expr(*index, mode)),
         },
+        // The bound variable is not a constant, so a folded body still reads
+        // it; the quantifier itself never folds away.
+        Expr::ForallRange {
+            name,
+            level,
+            lo,
+            hi,
+            body,
+        } => Expr::ForallRange {
+            name,
+            level,
+            lo: Box::new(fold_expr(*lo, mode)),
+            hi: Box::new(fold_expr(*hi, mode)),
+            body: Box::new(fold_expr(*body, mode)),
+        },
         leaf => leaf,
     }
 }

@@ -2122,6 +2122,41 @@ impl<'a> Engine<'a> {
                 value: EvalResult::Scalar(0),
                 sym: None,
             },
+            Expr::BoundVar(level) => CEval {
+                value: EvalResult::Scalar(self.vm.bound_value(*level)),
+                sym: None,
+            },
+            Expr::ForallRange {
+                level,
+                lo,
+                hi,
+                body,
+                ..
+            } => {
+                // Concrete only: a bounded quantifier contributes no symbolic
+                // constraint (input finding only, never a verdict).
+                let lo = crate::vm::forall_range_bound(self.eval_i64(lo).value, "lower");
+                let hi = crate::vm::forall_range_bound(self.eval_i64(hi).value, "upper");
+                crate::vm::check_forall_range(lo, hi);
+                let level = *level as usize;
+                self.vm.bound_vals.truncate(level);
+                self.vm.bound_vals.push(lo);
+                let mut holds = true;
+                let mut k = lo;
+                while k < hi {
+                    self.vm.bound_vals[level] = k;
+                    if !self.eval_bool(body).value {
+                        holds = false;
+                        break;
+                    }
+                    k += 1;
+                }
+                self.vm.bound_vals.truncate(level);
+                CEval {
+                    value: EvalResult::Bool(holds),
+                    sym: None,
+                }
+            }
         }
     }
 

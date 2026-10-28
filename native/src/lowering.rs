@@ -30,6 +30,10 @@ pub struct InternTable {
     frame: Option<Frame>,
     /// Semantics mode the program is being lowered under.
     pub mode: SemanticsMode,
+    /// Bound variables of the enclosing bounded quantifiers being lowered,
+    /// outermost first (`lower_bounded_forall`).  An identifier naming one
+    /// lowers to `Expr::BoundVar(level)`, never to a program variable.
+    bound: Vec<String>,
 }
 
 impl InternTable {
@@ -39,7 +43,16 @@ impl InternTable {
             names: NameTable::new(),
             frame: None,
             mode,
+            bound: Vec::new(),
         }
+    }
+
+    /// The level of the innermost enclosing bound variable named `name`.
+    fn bound_level(&self, name: &str) -> Option<u32> {
+        self.bound
+            .iter()
+            .rposition(|bound| bound == name)
+            .map(|level| level as u32)
     }
 
     /// Intern a variable name, applying the active inlining frame: a name that
@@ -577,7 +590,14 @@ pub fn lower_program_full(
 pub(crate) fn expr_contains_is_external(expr: &Expr) -> bool {
     match expr {
         Expr::IsExternal => true,
-        Expr::Var(_) | Expr::Const(_) | Expr::ConstBig(_) | Expr::Bool(_) => false,
+        Expr::Var(_) | Expr::Const(_) | Expr::ConstBig(_) | Expr::Bool(_) | Expr::BoundVar(_) => {
+            false
+        }
+        Expr::ForallRange { lo, hi, body, .. } => {
+            expr_contains_is_external(lo)
+                || expr_contains_is_external(hi)
+                || expr_contains_is_external(body)
+        }
         Expr::BinOp { lhs, rhs, .. } => {
             expr_contains_is_external(lhs) || expr_contains_is_external(rhs)
         }
@@ -1100,44 +1120,300 @@ fn is_memtransfer_call(name: &str) -> bool {
     name.starts_with("llvm.memmove.") || name.starts_with("llvm.memcpy.")
 }
 
-/// Lower a quantified assume (memset/memcpy patterns).
+/// Lower a quantified assume: a memset/memcpy contract by its pattern, any
+/// other by `lower_bounded_forall`.  A quantified assume of neither shape
+/// stops the lowering (panic), naming the part of the shape it lacks.
 fn lower_quantified_assume(
     py: Python<'_>,
     q_expr: &Bound<'_, PyAny>,
     intern: &mut InternTable,
 ) -> PyResult<Stmt> {
     let expression = q_expr.getattr("expression")?;
-    let op: String = expression.getattr("op")?.extract()?;
 
     // Get all boogie variables in the expression
     let utils = py.import_bound("interpreter.utils.program")?;
     let boogie_vars_set = utils.call_method1("extract_boogie_variables", (&expression,))?;
     let boogie_vars: Vec<Bound<'_, PyAny>> =
         boogie_vars_set.iter()?.collect::<PyResult<Vec<_>>>()?;
-
-    // Classify by checking variable name suffixes
-    let mut var_names: Vec<(String, VarId)> = Vec::new();
+    let mut names: Vec<String> = Vec::with_capacity(boogie_vars.len());
     for v in &boogie_vars {
-        let name: String = v.getattr("name")?.extract::<String>()?;
-        let var_id = intern.intern(&name);
-        var_names.push((name, var_id));
+        names.push(v.getattr("name")?.extract::<String>()?);
     }
 
     // Classify by the inlining frame prefix too: pre-inline, a callee's own
     // quantifier vars (M.ret/dst/len) don't carry "memset"/"memcpy" — only the
     // enclosing proc name does (e.g. inline$$memcpy.i8.cross_product$N$).
     let frame_pfx: String = intern.frame_prefix().unwrap_or("").to_string();
-    let is_memset =
-        frame_pfx.contains("memset") || var_names.iter().any(|(n, _)| n.contains("memset"));
-    let is_memcpy =
-        frame_pfx.contains("memcpy") || var_names.iter().any(|(n, _)| n.contains("memcpy"));
+    let is_memset = frame_pfx.contains("memset") || names.iter().any(|n| n.contains("memset"));
+    let is_memcpy = frame_pfx.contains("memcpy") || names.iter().any(|n| n.contains("memcpy"));
 
-    if is_memset {
-        lower_memset_assume(&expression, &op, &var_names, q_expr)
-    } else if is_memcpy {
-        lower_memcpy_assume(&expression, &op, &var_names)
+    if is_memset || is_memcpy {
+        let op: String = expression.getattr("op")?.extract()?;
+        // Classify by checking variable name suffixes (interned in the
+        // extraction order, as always).
+        let var_names: Vec<(String, VarId)> = names
+            .into_iter()
+            .map(|name| {
+                let var_id = intern.intern(&name);
+                (name, var_id)
+            })
+            .collect();
+        if is_memset {
+            lower_memset_assume(&expression, &op, &var_names, q_expr)
+        } else {
+            lower_memcpy_assume(&expression, &op, &var_names)
+        }
     } else {
-        panic!("Unknown quantified assume pattern");
+        match lower_bounded_forall(py, q_expr, intern)? {
+            Ok(expr) => Ok(Stmt::Assume { expr }),
+            Err(reason) => {
+                let shown: String = q_expr
+                    .str()
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|_| "?".to_string());
+                let shown: String = shown.chars().take(400).collect();
+                panic!(
+                    "Unknown quantified assume pattern: {reason}. The native interpreter \
+                     executes a quantified assume only as a memset/memcpy contract or as a \
+                     bounded `forall k: int :: lo <= k && k < hi ==> body` (one int bound \
+                     variable, a guard of one lower and one upper bound whose other sides \
+                     do not mention it, a quantifier-free body). Condition: {shown}"
+                )
+            }
+        }
+    }
+}
+
+/// One side of a bounded quantifier's range, normalized to the half-open
+/// `[lo, hi)`.
+enum RangeBound {
+    Lower(Expr),
+    Upper(Expr),
+}
+
+/// Lower the condition of a bounded universal assume,
+/// `forall k: int :: G ==> body`, to `Expr::ForallRange`.
+///
+/// `G` is the conjunction (`&&`, any nesting) of exactly one lower and one
+/// upper bound on the bare bound variable: `lo <= k` / `k >= lo` (or strict,
+/// `lo < k` / `k > lo`, lowered as `lo + 1 <= k`) and `k < hi` / `hi > k`
+/// (or inclusive, `k <= hi` / `hi >= k`, lowered as `k < hi + 1`).  The other
+/// side of each bound must not mention `k`; it is evaluated in the state at
+/// the assume.  `body` is quantifier-free (`lower_expr_impl` stops at a
+/// nested quantifier).  For every `k` outside `[lo, hi)` the guard is false,
+/// so the implication holds there; inside it the guard is true, so the
+/// condition holds iff `body` holds at every `k` in `[lo, hi)`.
+///
+/// `Ok(Err(reason))` when the condition does not have this shape.
+fn lower_bounded_forall(
+    py: Python<'_>,
+    q_expr: &Bound<'_, PyAny>,
+    intern: &mut InternTable,
+) -> PyResult<Result<Expr, String>> {
+    let quantifier: String = q_expr.getattr("quantifier")?.str()?.to_string();
+    if quantifier != "forall" {
+        return Ok(Err(format!("the quantifier is `{quantifier}`, not `forall`")));
+    }
+    let type_arguments = q_expr.getattr("type_arguments")?;
+    if !type_arguments.is_none() && type_arguments.len()? != 0 {
+        return Ok(Err("the quantifier has type arguments".to_string()));
+    }
+    let variables = q_expr.getattr("variables")?;
+    let variables: &Bound<'_, PyList> = variables.downcast()?;
+    if variables.len() != 1 {
+        return Ok(Err(format!(
+            "it has {} bound-variable declarations, not one",
+            variables.len()
+        )));
+    }
+    let declaration = variables.get_item(0)?;
+    let declared = declaration.getattr("names")?;
+    let declared: &Bound<'_, PyList> = declared.downcast()?;
+    if declared.len() != 1 {
+        return Ok(Err(format!(
+            "it binds {} variables, not one",
+            declared.len()
+        )));
+    }
+    let name: String = declared.get_item(0)?.extract()?;
+    let var_type = declaration.getattr("type")?;
+    if var_type.get_type().name()? != "IntegerType" {
+        return Ok(Err(format!(
+            "bound variable `{name}` has type `{}`, not `int`",
+            var_type.str()?
+        )));
+    }
+    let implication = q_expr.getattr("expression")?;
+    let is_implication = implication.get_type().name()? == "BinaryExpression"
+        && implication.getattr("op")?.extract::<String>()? == "==>";
+    if !is_implication {
+        return Ok(Err("its body is not an implication `guard ==> body`".to_string()));
+    }
+    let mut guard: Vec<Bound<'_, PyAny>> = Vec::new();
+    collect_py_conjuncts(&implication.getattr("lhs")?, &mut guard)?;
+    let body = implication.getattr("rhs")?;
+
+    let level = intern.bound.len() as u32;
+    intern.bound.push(name.clone());
+    let lowered = (|| -> PyResult<Result<Expr, String>> {
+        if guard.len() != 2 {
+            return Ok(Err(format!(
+                "its guard has {} conjuncts, not a lower and an upper bound on `{name}`",
+                guard.len()
+            )));
+        }
+        let mut lo: Option<Expr> = None;
+        let mut hi: Option<Expr> = None;
+        for conjunct in &guard {
+            match lower_range_bound(py, conjunct, &name, level, intern)? {
+                Err(reason) => return Ok(Err(reason)),
+                Ok(RangeBound::Lower(e)) if lo.is_none() => lo = Some(e),
+                Ok(RangeBound::Upper(e)) if hi.is_none() => hi = Some(e),
+                Ok(_) => {
+                    return Ok(Err(format!(
+                        "its guard bounds `{name}` twice from the same side"
+                    )))
+                }
+            }
+        }
+        let (Some(lo), Some(hi)) = (lo, hi) else {
+            unreachable!("two conjuncts, neither side bounded twice");
+        };
+        let body = lower_expr_impl(py, &body, intern)?;
+        Ok(Ok(Expr::ForallRange {
+            name: name.clone(),
+            level,
+            lo: Box::new(fold::fold_expr(lo, intern.mode)),
+            hi: Box::new(fold::fold_expr(hi, intern.mode)),
+            body: Box::new(body),
+        }))
+    })();
+    intern.bound.truncate(level as usize);
+    lowered
+}
+
+/// The conjuncts of a Python AST condition: `&&` flattened.
+fn collect_py_conjuncts<'py>(
+    expr: &Bound<'py, PyAny>,
+    out: &mut Vec<Bound<'py, PyAny>>,
+) -> PyResult<()> {
+    if expr.get_type().name()? == "BinaryExpression"
+        && expr.getattr("op")?.extract::<String>()? == "&&"
+    {
+        collect_py_conjuncts(&expr.getattr("lhs")?, out)?;
+        collect_py_conjuncts(&expr.getattr("rhs")?, out)?;
+    } else {
+        out.push(expr.clone());
+    }
+    Ok(())
+}
+
+/// Lower one guard conjunct of a bounded quantifier (`lower_bounded_forall`)
+/// to a `RangeBound` of the half-open range; `Ok(Err(reason))` when it is not
+/// a comparison of the bare bound variable with an expression free of it.
+fn lower_range_bound(
+    py: Python<'_>,
+    conjunct: &Bound<'_, PyAny>,
+    name: &str,
+    level: u32,
+    intern: &mut InternTable,
+) -> PyResult<Result<RangeBound, String>> {
+    let shown = || {
+        conjunct
+            .str()
+            .map(|s| s.to_string())
+            .unwrap_or_else(|_| "?".to_string())
+    };
+    if conjunct.get_type().name()? != "BinaryExpression" {
+        return Ok(Err(format!("guard conjunct `{}` is not a comparison", shown())));
+    }
+    let op: String = conjunct.getattr("op")?.extract()?;
+    if !matches!(op.as_str(), "<" | "<=" | ">" | ">=") {
+        return Ok(Err(format!(
+            "guard conjunct `{}` is not a `<`, `<=`, `>` or `>=` comparison",
+            shown()
+        )));
+    }
+    let is_bound_var = |side: &Bound<'_, PyAny>| -> PyResult<bool> {
+        Ok(side.get_type().name()? == "StorageIdentifier"
+            && side.getattr("name")?.extract::<String>()? == name)
+    };
+    let lhs = conjunct.getattr("lhs")?;
+    let rhs = conjunct.getattr("rhs")?;
+    let (var_on_left, other) = match (is_bound_var(&lhs)?, is_bound_var(&rhs)?) {
+        (true, false) => (true, rhs),
+        (false, true) => (false, lhs),
+        _ => {
+            return Ok(Err(format!(
+                "guard conjunct `{}` does not compare the bare `{name}` with another expression",
+                shown()
+            )))
+        }
+    };
+    let other = lower_expr_impl(py, &other, intern)?;
+    if expr_mentions_bound(&other, level) {
+        return Ok(Err(format!(
+            "guard conjunct `{}` bounds `{name}` by an expression that mentions it",
+            shown()
+        )));
+    }
+    let plus_one = |e: Expr| Expr::BinOp {
+        op: BinOp::Add,
+        lhs: Box::new(e),
+        rhs: Box::new(Expr::Const(1)),
+    };
+    // Normalize to `k OP other`.
+    let op = if var_on_left {
+        op
+    } else {
+        match op.as_str() {
+            "<" => ">",
+            "<=" => ">=",
+            ">" => "<",
+            _ => "<=",
+        }
+        .to_string()
+    };
+    Ok(Ok(match op.as_str() {
+        "<" => RangeBound::Upper(other),
+        "<=" => RangeBound::Upper(plus_one(other)),
+        ">" => RangeBound::Lower(plus_one(other)),
+        _ => RangeBound::Lower(other),
+    }))
+}
+
+/// Whether `expr` reads the bound variable of `level`.
+fn expr_mentions_bound(expr: &Expr, level: u32) -> bool {
+    match expr {
+        Expr::BoundVar(l) => *l == level,
+        Expr::Var(_) | Expr::Const(_) | Expr::ConstBig(_) | Expr::Bool(_) | Expr::IsExternal => {
+            false
+        }
+        Expr::Not(inner) => expr_mentions_bound(inner, level),
+        Expr::BinOp { lhs, rhs, .. } => {
+            expr_mentions_bound(lhs, level) || expr_mentions_bound(rhs, level)
+        }
+        Expr::Builtin { args, .. } => args.iter().any(|a| expr_mentions_bound(a, level)),
+        Expr::Store {
+            map, index, value, ..
+        } => {
+            expr_mentions_bound(map, level)
+                || expr_mentions_bound(index, level)
+                || expr_mentions_bound(value, level)
+        }
+        Expr::Load { map, index, .. } => {
+            expr_mentions_bound(map, level) || expr_mentions_bound(index, level)
+        }
+        Expr::IfThenElse { cond, then_, else_ } => {
+            expr_mentions_bound(cond, level)
+                || expr_mentions_bound(then_, level)
+                || expr_mentions_bound(else_, level)
+        }
+        Expr::ForallRange { lo, hi, body, .. } => {
+            expr_mentions_bound(lo, level)
+                || expr_mentions_bound(hi, level)
+                || expr_mentions_bound(body, level)
+        }
     }
 }
 
@@ -1404,6 +1680,9 @@ fn lower_expr_impl(
     match type_name.as_str() {
         "StorageIdentifier" | "ProcedureIdentifier" => {
             let name: String = expr.getattr("name")?.extract()?;
+            if let Some(level) = intern.bound_level(&name) {
+                return Ok(Expr::BoundVar(level));
+            }
             let var_id = intern.intern(&name);
             Ok(Expr::Var(var_id))
         }
@@ -1625,6 +1904,12 @@ fn lower_expr_impl(
             let inner = expr.getattr("expression")?;
             lower_expr_impl(py, &inner, intern)
         }
+        "QuantifiedExpression" => panic!(
+            "Unsupported quantified expression: the native interpreter evaluates a \
+             quantifier only as the whole condition of an assume (a memset/memcpy \
+             contract or a bounded forall with a quantifier-free body), not nested \
+             inside an expression"
+        ),
         _ => panic!("Unknown expression type: {}", type_name),
     }
 }

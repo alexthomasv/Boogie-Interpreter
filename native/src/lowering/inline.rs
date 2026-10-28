@@ -1051,6 +1051,10 @@ fn expr_refs_var(expr: &Expr, target: VarId) -> bool {
                 || expr_refs_var(then_, target)
                 || expr_refs_var(else_, target)
         }
+        Expr::BoundVar(_) => false,
+        Expr::ForallRange { lo, hi, body, .. } => {
+            expr_refs_var(lo, target) || expr_refs_var(hi, target) || expr_refs_var(body, target)
+        }
     }
 }
 
@@ -1084,6 +1088,10 @@ fn expr_find_var_named(expr: &Expr, var_names: &NameTable, substr: &str) -> Opti
         Expr::IfThenElse { cond, then_, else_ } => expr_find_var_named(cond, var_names, substr)
             .or_else(|| expr_find_var_named(then_, var_names, substr))
             .or_else(|| expr_find_var_named(else_, var_names, substr)),
+        Expr::BoundVar(_) => None,
+        Expr::ForallRange { lo, hi, body, .. } => expr_find_var_named(lo, var_names, substr)
+            .or_else(|| expr_find_var_named(hi, var_names, substr))
+            .or_else(|| expr_find_var_named(body, var_names, substr)),
     }
 }
 

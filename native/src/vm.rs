@@ -378,7 +378,18 @@ pub struct VM {
     /// cells the input does not determine.  Counted only while memory
     /// records are written.
     pub mem_undetermined: u64,
+    /// Values of the bound variables of the `Expr::ForallRange`s being
+    /// evaluated, indexed by level (`Expr::BoundVar`).
+    pub(crate) bound_vals: Vec<i64>,
+    /// The last `Expr::ForallRange` evaluated to false: its `(lo, hi)` and the
+    /// first bound-variable value at which its body was false
+    /// (`describe_assume_expr`).  `None` after one that held.
+    forall_failure: Option<(i64, i64, i64)>,
 }
+
+/// The most instances one `Expr::ForallRange` evaluation may have.  A larger
+/// range stops the run (panic) instead of executing for an unbounded time.
+pub(crate) const FORALL_RANGE_MAX_INSTANCES: i128 = 1 << 24;
 
 /// Two's-complement fold of an exact integer into the 64-bit address/value
 /// space of the memory map: `v mod 2^64`, read back as i64.
@@ -516,6 +527,8 @@ impl VM {
             entry_cells_fixed: Vec::new(),
             unmodelled_evals: [0; 1],
             mem_undetermined: 0,
+            bound_vals: Vec::new(),
+            forall_failure: None,
         }
     }
 
@@ -2514,6 +2527,15 @@ impl VM {
         let mut cond = String::new();
         let mut vars: Vec<VarId> = Vec::new();
         self.render_expr(expr, program, &mut cond, &mut vars);
+        // A false bounded quantifier: the instance that was false.
+        if let (Some((lo, hi, k)), Some((name, level))) =
+            (self.forall_failure, first_forall_range(expr))
+        {
+            cond.push_str(&format!(
+                "  [false at #{}:{}={} of [{}, {})]",
+                level, name, k, lo, hi
+            ));
+        }
         let mut vals = String::new();
         for vid in vars.iter().take(12) {
             if !vals.is_empty() {
@@ -2629,6 +2651,22 @@ impl VM {
                 out.push(')');
             }
             Expr::IsExternal => out.push_str("$isExternal"),
+            Expr::BoundVar(level) => out.push_str(&format!("#{}", level)),
+            Expr::ForallRange {
+                name,
+                level,
+                lo,
+                hi,
+                body,
+            } => {
+                out.push_str(&format!("(forall #{}:{} in [", level, name));
+                self.render_expr(lo, program, out, vars);
+                out.push_str(", ");
+                self.render_expr(hi, program, out, vars);
+                out.push_str(") :: ");
+                self.render_expr(body, program, out, vars);
+                out.push(')');
+            }
         }
     }
 
@@ -2953,7 +2991,66 @@ impl VM {
                 }
                 EvalResult::Scalar(0)
             }
+            Expr::BoundVar(level) => EvalResult::Scalar(self.bound_value(*level)),
+            Expr::ForallRange {
+                level,
+                lo,
+                hi,
+                body,
+                ..
+            } => EvalResult::Bool(self.eval_forall_range(*level, lo, hi, body, program)),
         }
+    }
+
+    /// The value of the bound variable of `level` (`Expr::BoundVar`).
+    #[inline]
+    pub(crate) fn bound_value(&self, level: u32) -> i64 {
+        match self.bound_vals.get(level as usize) {
+            Some(v) => *v,
+            None => panic!(
+                "bounded forall: bound variable of level {} read outside its quantifier",
+                level
+            ),
+        }
+    }
+
+    /// Evaluate a bounded universal quantifier (`Expr::ForallRange`): its
+    /// range bounds once, in the current state, then its body with the bound
+    /// variable at each integer of `[lo, hi)` in increasing order, stopping at
+    /// the first instance that is false.  True iff every instance holds (so
+    /// true for an empty range).  Records the first false instance for
+    /// `describe_assume_expr`.  Each instance is an ordinary evaluation: its
+    /// reads are traced and counted as those of the statement, exactly as the
+    /// same condition written once per instance would be.
+    fn eval_forall_range(
+        &mut self,
+        level: u32,
+        lo: &Expr,
+        hi: &Expr,
+        body: &Expr,
+        program: &CompiledProgram,
+    ) -> bool {
+        let lo_value = self.eval(lo, program);
+        let lo = forall_range_bound(lo_value, "lower");
+        let hi_value = self.eval(hi, program);
+        let hi = forall_range_bound(hi_value, "upper");
+        check_forall_range(lo, hi);
+        let level = level as usize;
+        self.bound_vals.truncate(level);
+        self.bound_vals.push(lo);
+        let mut failed = None;
+        let mut k = lo;
+        while k < hi {
+            self.bound_vals[level] = k;
+            if !self.eval_bool(body, program) {
+                failed = Some(k);
+                break;
+            }
+            k += 1;
+        }
+        self.bound_vals.truncate(level);
+        self.forall_failure = failed.map(|k| (lo, hi, k));
+        failed.is_none()
     }
 
     /// Evaluate an expression and extract the i64 value.
@@ -3261,6 +3358,62 @@ fn two_maps(maps: &mut [MemoryMap], dst: usize, src: usize) -> (&mut MemoryMap, 
     }
 }
 
+/// The bound variable (name, level) of the first `Expr::ForallRange` in
+/// `expr`, outermost first.
+fn first_forall_range(expr: &Expr) -> Option<(&str, u32)> {
+    match expr {
+        Expr::ForallRange { name, level, .. } => Some((name.as_str(), *level)),
+        Expr::Var(_)
+        | Expr::Const(_)
+        | Expr::ConstBig(_)
+        | Expr::Bool(_)
+        | Expr::IsExternal
+        | Expr::BoundVar(_) => None,
+        Expr::Not(inner) => first_forall_range(inner),
+        Expr::BinOp { lhs, rhs, .. } => {
+            first_forall_range(lhs).or_else(|| first_forall_range(rhs))
+        }
+        Expr::Builtin { args, .. } => args.iter().find_map(first_forall_range),
+        Expr::Store {
+            map, index, value, ..
+        } => first_forall_range(map)
+            .or_else(|| first_forall_range(index))
+            .or_else(|| first_forall_range(value)),
+        Expr::Load { map, index, .. } => {
+            first_forall_range(map).or_else(|| first_forall_range(index))
+        }
+        Expr::IfThenElse { cond, then_, else_ } => first_forall_range(cond)
+            .or_else(|| first_forall_range(then_))
+            .or_else(|| first_forall_range(else_)),
+    }
+}
+
+/// A bounded quantifier's range bound as an i64 (`Expr::ForallRange`).
+pub(crate) fn forall_range_bound(value: EvalResult, which: &str) -> i64 {
+    match value {
+        EvalResult::Scalar(v) => v,
+        EvalResult::Bool(b) => b as i64,
+        EvalResult::Big(b) => panic!(
+            "bounded forall: the {} bound {} is outside i64",
+            which, b
+        ),
+        EvalResult::MapRef(_) => panic!("bounded forall: the {} bound is a map", which),
+    }
+}
+
+/// Stop (panic) on a bounded quantifier range of more than
+/// `FORALL_RANGE_MAX_INSTANCES` instances.
+pub(crate) fn check_forall_range(lo: i64, hi: i64) {
+    let instances = (hi as i128) - (lo as i128);
+    if instances > FORALL_RANGE_MAX_INSTANCES {
+        panic!(
+            "bounded forall: the range [{}, {}) has {} instances, more than the {} \
+             one evaluation may execute",
+            lo, hi, instances, FORALL_RANGE_MAX_INSTANCES
+        );
+    }
+}
+
 /// Result of evaluating an expression.
 #[derive(Debug, Clone)]
 pub enum EvalResult {
@@ -3309,6 +3462,12 @@ fn collect_expr_vars(expr: &Expr, vars: &mut Vec<VarId>, reads_memory: &mut bool
             collect_expr_vars(else_, vars, reads_memory);
         }
         Expr::Not(inner) => collect_expr_vars(inner, vars, reads_memory),
+        Expr::BoundVar(_) => {}
+        Expr::ForallRange { lo, hi, body, .. } => {
+            collect_expr_vars(lo, vars, reads_memory);
+            collect_expr_vars(hi, vars, reads_memory);
+            collect_expr_vars(body, vars, reads_memory);
+        }
     }
 }
 
@@ -3385,6 +3544,12 @@ fn count_var_occurrences(expr: &Expr, counts: &mut FxHashMap<VarId, usize>) {
             count_var_occurrences(else_, counts);
         }
         Expr::Not(inner) => count_var_occurrences(inner, counts),
+        Expr::BoundVar(_) => {}
+        Expr::ForallRange { lo, hi, body, .. } => {
+            count_var_occurrences(lo, counts);
+            count_var_occurrences(hi, counts);
+            count_var_occurrences(body, counts);
+        }
     }
 }
 
@@ -4974,5 +5139,160 @@ mod tests {
         let (body, entry) = memset_into_n(0, 8);
         let (vm, _status) = run_audit_program(body, entry);
         assert_eq!(vm.fold_conflicts().len(), 1);
+    }
+
+    // ---- bounded quantified assumes (`Expr::ForallRange`) ----------------
+    //
+    // `run_audit_program` variables: 0 `$M`, 1 `$N` (maps), 2 `$d`, 3 `$l`,
+    // 4 `$v`, 5 `$R`.  The body starts at pc 10.
+
+    fn bin(op: BinOp, lhs: Expr, rhs: Expr) -> Expr {
+        Expr::BinOp {
+            op,
+            lhs: Box::new(lhs),
+            rhs: Box::new(rhs),
+        }
+    }
+
+    fn load_m(index: Expr) -> Expr {
+        Expr::Load {
+            bit_width: 8,
+            map: Box::new(Expr::Var(0)),
+            index: Box::new(index),
+        }
+    }
+
+    /// `assume (forall k :: lo <= k && k < hi ==> body)`.
+    fn forall_assume(lo: Expr, hi: Expr, body: Expr) -> Stmt {
+        Stmt::Assume {
+            expr: Expr::ForallRange {
+                name: "k".to_string(),
+                level: 0,
+                lo: Box::new(lo),
+                hi: Box::new(hi),
+                body: Box::new(body),
+            },
+        }
+    }
+
+    /// `$M[$d + k] <= 200`.
+    fn cell_at_most_200() -> Expr {
+        bin(
+            BinOp::Le,
+            load_m(bin(BinOp::Add, Expr::Var(2), Expr::BoundVar(0))),
+            Expr::Const(200),
+        )
+    }
+
+    /// Cells `$d .. $d + values.len()` of `$M` hold `values`; `$l` is their count.
+    fn cells_from_d(d: i64, values: Vec<i64>) -> impl FnOnce(&mut VM) {
+        move |vm: &mut VM| {
+            for (offset, value) in values.iter().enumerate() {
+                vm.memory_maps[0].set(d + offset as i64, *value);
+            }
+            vm.set_scalar(2, d, true);
+            vm.set_scalar(3, values.len() as i64, true);
+        }
+    }
+
+    #[test]
+    fn a_bounded_forall_assume_holds_when_every_instance_holds() {
+        let body = vec![
+            forall_assume(Expr::Const(0), Expr::Var(3), cell_at_most_200()),
+            Stmt::Assign1 {
+                lhs: 4,
+                rhs: Expr::Const(1),
+            },
+        ];
+        let (vm, status) = run_audit_program(body, cells_from_d(40, vec![0, 200, 7, 199]));
+        assert!(matches!(status, ExecutionStatus::Completed), "{:?}", status);
+        assert!(matches!(vm.vars[4], Value::Scalar(1)));
+        assert!(vm.bound_vals.is_empty());
+    }
+
+    #[test]
+    fn a_bounded_forall_assume_false_at_one_instance_is_an_assume_violation() {
+        let body = vec![forall_assume(Expr::Const(0), Expr::Var(3), cell_at_most_200())];
+        let (_vm, status) = run_audit_program(body, cells_from_d(40, vec![0, 200, 201, 7]));
+        match status {
+            ExecutionStatus::AssumeViolation {
+                pc, reason, detail, ..
+            } => {
+                assert_eq!((pc, reason), (10, "assume"));
+                assert!(detail.contains("[false at #0:k=2 of [0, 4)]"), "{}", detail);
+                assert!(detail.contains("$d=40"), "{}", detail);
+            }
+            other => panic!("expected an assume violation, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn a_bounded_forall_over_an_empty_range_holds() {
+        // every cell violates the body, but no instance is in range
+        for (lo, hi) in [(Expr::Var(3), Expr::Var(3)), (Expr::Const(5), Expr::Const(2))] {
+            let body = vec![forall_assume(lo, hi, cell_at_most_200())];
+            let (_vm, status) = run_audit_program(body, cells_from_d(40, vec![250; 4]));
+            assert!(matches!(status, ExecutionStatus::Completed), "{:?}", status);
+        }
+    }
+
+    #[test]
+    fn a_bounded_forall_evaluates_nested_arithmetic_in_its_index_and_bounds() {
+        // forall k in [$l - 3, 2 * $l - 4) :: $M[($d + 2 * k) - 1] <= 200
+        // with $l = 4: k in [1, 4), cells $d+1, $d+3, $d+5 (`$l` is set
+        // explicitly: `cells_from_d` would make it the cell count)
+        let index = bin(
+            BinOp::Sub,
+            bin(
+                BinOp::Add,
+                Expr::Var(2),
+                bin(BinOp::Mul, Expr::Const(2), Expr::BoundVar(0)),
+            ),
+            Expr::Const(1),
+        );
+        let lo = bin(BinOp::Sub, Expr::Var(3), Expr::Const(3));
+        let hi = bin(
+            BinOp::Sub,
+            bin(BinOp::Mul, Expr::Const(2), Expr::Var(3)),
+            Expr::Const(4),
+        );
+        let body = |index: Expr| bin(BinOp::Le, load_m(index), Expr::Const(200));
+        // even offsets (never read) may exceed 200
+        let entry = |values: Vec<i64>| {
+            move |vm: &mut VM| {
+                for (offset, value) in values.iter().enumerate() {
+                    vm.memory_maps[0].set(40 + offset as i64, *value);
+                }
+                vm.set_scalar(2, 40, true);
+                vm.set_scalar(3, 4, true);
+            }
+        };
+        let values = vec![255, 1, 255, 2, 255, 3];
+        let assume = vec![forall_assume(lo.clone(), hi.clone(), body(index.clone()))];
+        let (_vm, status) = run_audit_program(assume, entry(values.clone()));
+        assert!(matches!(status, ExecutionStatus::Completed), "{:?}", status);
+        // an odd offset read at k = 3 exceeds 200
+        let mut bad = values;
+        bad[5] = 201;
+        let assume = vec![forall_assume(lo, hi, body(index))];
+        let (_vm, status) = run_audit_program(assume, entry(bad));
+        match status {
+            ExecutionStatus::AssumeViolation { reason, detail, .. } => {
+                assert_eq!(reason, "assume");
+                assert!(detail.contains("[false at #0:k=3 of [1, 4)]"), "{}", detail);
+            }
+            other => panic!("expected an assume violation, got {:?}", other),
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "bounded forall: the range [0, 16777217) has 16777217 instances")]
+    fn a_bounded_forall_over_too_large_a_range_stops_the_run() {
+        let body = vec![forall_assume(
+            Expr::Const(0),
+            Expr::Const(FORALL_RANGE_MAX_INSTANCES as i64 + 1),
+            Expr::Bool(true),
+        )];
+        let _ = run_audit_program(body, cells_from_d(40, vec![]));
     }
 }

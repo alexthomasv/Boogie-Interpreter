@@ -542,9 +542,30 @@ pub enum Expr {
     IsExternal,
     /// Integer constant beyond i64 — Int (exact-ℤ) mode only. BV mode never
     /// constructs this (an out-of-u64 literal is a loud lowering error there).
-    /// Kept as the LAST variant: bincode `.swcp` encoding is positional, so
-    /// appending preserves deserialization of every pre-existing package.
+    /// Appended after the original variants: bincode `.swcp` encoding is
+    /// positional, so appending preserves deserialization of every
+    /// pre-existing package.
     ConstBig(Box<num_bigint::BigInt>),
+    /// Bounded universal quantifier `forall k: int :: lo <= k && k < hi ==>
+    /// body`, the condition of an assume (`lowering::lower_bounded_forall`).
+    /// True iff `body` holds with its bound variable (`BoundVar`) at every
+    /// integer of `[lo, hi)`, so true for an empty range.  `lo` and `hi` are
+    /// evaluated once, before any instance, in the current state; neither
+    /// mentions the bound variable, and `body` is quantifier-free.
+    /// Appended after `ConstBig` (positional bincode, as above).
+    ForallRange {
+        /// The bound variable's source name (diagnostics only).
+        name: String,
+        /// The bound variable's level: the number of enclosing
+        /// `ForallRange`s (its `BoundVar` index).
+        level: u32,
+        lo: Box<Expr>,
+        hi: Box<Expr>,
+        body: Box<Expr>,
+    },
+    /// The bound variable of the `level`-th enclosing `ForallRange`, counted
+    /// from the outermost (0).  Occurs only inside a `ForallRange` body.
+    BoundVar(u32),
 }
 
 /// Binary operators at the Boogie level.
