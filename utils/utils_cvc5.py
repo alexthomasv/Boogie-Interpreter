@@ -7,9 +7,11 @@ from interpreter.parser.type import BooleanType, IntegerType, CustomType, MapTyp
 from interpreter.utils.cvc5_helper import pretty_print_term, sign_extend, zero_extend
 from interpreter.utils.cvc5_serde import (
     SerializedCvc5TermV2 as _SerializedCvc5TermV2,
+    bound_variable as _bound_variable,
     deserialize_cvc5_term as _deserialize_cvc5_term,
     hollow_to_str as _hollow_to_str,
 )
+import contextvars
 
 from interpreter.utils.program import boogie_type_bitwidth
 from collections import deque
@@ -1213,11 +1215,78 @@ def _coerce_bool_int_literal_equality(solver, lhs, rhs):
     return None
 
 
+class BinderScopeError(ValueError):
+    """A quantifier the verifier refuses to lower, or a name that resolves to
+    a bound variable outside the quantifier that binds it.
+
+    A binder whose name is a program symbol (a name ``state_cache.cvc5_var``
+    resolves: a global, a constant, an entry-procedure parameter, return or
+    local, of either lane, or a runtime-registered symbol) is refused: the
+    verifier's term for the quantifier would otherwise depend on which of the
+    two the name means at each use."""
+
+
+#: The binders of the quantifiers being lowered by ``convert_expr_cvc5``,
+#: outermost first: a tuple of ``(name, VARIABLE term)``.  An identifier
+#: resolves to its innermost binder before any program symbol (Boogie
+#: scoping).  Binders never enter ``state_cache.cached_id_to_cvc5``.
+_BOUND_SCOPE: contextvars.ContextVar = contextvars.ContextVar(
+    "convert_expr_cvc5_bound_scope", default=())
+
+_QUANTIFIER_KINDS = {"forall": Kind.FORALL, "exists": Kind.EXISTS}
+
+
+def _names_program_symbol(state_cache, name: str) -> bool:
+    """Whether ``name`` resolves to a program term in ``state_cache``."""
+    try:
+        return state_cache.cvc5_var(name) is not None
+    except KeyError:
+        return False
+
+
+def _convert_quantified(cvc5_fn_map, state_cache, solver, expr, mono_mem) -> Term:
+    """``forall`` -> ``FORALL``, ``exists`` -> ``EXISTS``, binders scoped to
+    the body.  Refuses (``BinderScopeError``) any other quantifier, a binder
+    named like a program symbol, and a name bound twice by one quantifier."""
+    quantifier = str(expr.quantifier)
+    kind = _QUANTIFIER_KINDS.get(quantifier)
+    if kind is None:
+        raise BinderScopeError(f"unsupported quantifier {quantifier!r} in {expr}")
+    binders: list[tuple[str, Term]] = []
+    for v in expr.variables:
+        assert len(v.names) == 1
+        name = str(v.names[0])
+        if any(name == bound for bound, _term in binders):
+            raise BinderScopeError(
+                f"quantifier binds {name!r} twice: {expr}")
+        if _names_program_symbol(state_cache, name):
+            raise BinderScopeError(
+                f"quantifier binder {name!r} has the name of a program symbol; "
+                f"rename the bound variable: {expr}")
+        sort = convert_type_to_cvc5(solver, v.type)
+        binders.append((name, _bound_variable(state_cache, solver, name, sort)))
+    token = _BOUND_SCOPE.set(_BOUND_SCOPE.get() + tuple(binders))
+    try:
+        body = convert_expr_cvc5(
+            cvc5_fn_map, state_cache, solver, expr.expression, mono_mem)
+    finally:
+        _BOUND_SCOPE.reset(token)
+    variables = solver.mkTerm(Kind.VARIABLE_LIST, *(term for _name, term in binders))
+    return solver.mkTerm(kind, variables, body)
+
+
 def convert_expr_cvc5(cvc5_fn_map, state_cache, solver, expr, mono_mem: bool) -> Term:
     if isinstance(expr, StorageIdentifier) or isinstance(expr, ProcedureIdentifier):
+        for bound, term in reversed(_BOUND_SCOPE.get()):
+            if bound == expr.name:
+                return term
         result = state_cache.cvc5_var(expr.name)
         if result is None:
             raise ValueError(f"cvc5_var returned None for '{expr.name}'")
+        if result.getKind() == Kind.VARIABLE:
+            raise BinderScopeError(
+                f"'{expr.name}' resolves to a bound variable outside any "
+                "quantifier that binds it")
         return result
     elif isinstance(expr, BinaryExpression):
         if expr.op in cvc5_fn_map:
@@ -1285,35 +1354,7 @@ def convert_expr_cvc5(cvc5_fn_map, state_cache, solver, expr, mono_mem: bool) ->
             index = solver.mkBitVector(map_term.getSort().getArrayIndexSort().getBitVectorSize(), index_value)
         return solver.mkTerm(Kind.SELECT, map_term, index)
     elif isinstance(expr, QuantifiedExpression):
-        IndentLogger.debug(f"WARNING: quantified expression not supported: {expr}")
-        quantified_vars = []
-        # Cache the bound mkVar by name and reuse it on every subsequent
-        # forall that binds the same name.  cvc5's FORALL creates a scope
-        # per binder, so sharing one mkVar across sibling/nested foralls
-        # is semantically fine — and it guarantees the VL entry and every
-        # body reference resolve to the SAME cvc5 Term, which is what
-        # ``assertFormula`` requires (mismatched mkVars with the same
-        # name are rejected as "free variables" deep in cvc5's C++).
-        #
-        # Assumption: a name used as a forall binder in SMACK-generated
-        # Boogie is never also used as a free constant with the same
-        # symbol.  If a same-named CONSTANT is in the cache we promote
-        # it to VARIABLE — this is the bound-var-wins design documented
-        # in tests/test_qfall_cache_pollution.py.
-        for v in expr.variables:
-            assert len(v.names) == 1
-            name = v.names[0]
-            cached = state_cache.cached_id_to_cvc5.get(name)
-            if cached is not None and cached.getKind() == Kind.VARIABLE:
-                var_cvc5 = cached
-            else:
-                var_cvc5 = solver.mkVar(convert_type_to_cvc5(solver, v.type), name)
-                state_cache.cached_id_to_cvc5[name] = var_cvc5
-            quantified_vars.append(var_cvc5)
-        quantifiedVariables = solver.mkTerm(Kind.VARIABLE_LIST, *quantified_vars)
-        q_expr = convert_expr_cvc5(cvc5_fn_map, state_cache, solver, expr.expression, mono_mem)
-        forall_expr = solver.mkTerm(Kind.FORALL, quantifiedVariables, q_expr)
-        return forall_expr
+        return _convert_quantified(cvc5_fn_map, state_cache, solver, expr, mono_mem)
     elif isinstance(expr, IfExpression):
         cond = convert_expr_cvc5(cvc5_fn_map, state_cache, solver, expr.condition, mono_mem)
         then_branch = convert_expr_cvc5(cvc5_fn_map, state_cache, solver, expr.then, mono_mem)
@@ -1522,8 +1563,14 @@ def make_to_cvc5(fn_map, state_cache):
     """
     def to_cvc5(expr, mono_mem: bool = True,
                 quantifier_handling: bool = False):
+        # Without quantifier handling a quantified condition is the constant
+        # ``true`` (historical lowering, either quantifier): it is not
+        # lowered at all, so it neither reads nor refuses its binders.
+        if not quantifier_handling and isinstance(expr, QuantifiedExpression):
+            return state_cache.solver.mkTrue()
         ret = convert_expr_cvc5(fn_map, state_cache, state_cache.solver, expr, mono_mem)
-        if ret.getKind() == Kind.FORALL and not quantifier_handling:
+        if (ret.getKind() in (Kind.FORALL, Kind.EXISTS)
+                and not quantifier_handling):
             ret = state_cache.solver.mkTrue()
         return ret
 

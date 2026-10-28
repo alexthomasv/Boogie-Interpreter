@@ -580,12 +580,28 @@ def _sort_from_signature_cached(state_cache, sig: SerializedSort):
 
 
 def _lookup_free_const(state_cache, node: SerializedNode):
+    """The program constant a serialized CONSTANT node names, or None.
+
+    A CONSTANT node is rebuilt only as a CONSTANT of the node's own sort.  A
+    same-named entry that is a bound VARIABLE, or a constant of another sort,
+    is a different symbol: decoding it as this node would change the term's
+    meaning, so it fails closed (``Cvc5SerdeError``) instead.
+    """
     cvc5_var = getattr(state_cache, "cvc5_var", None)
     if cvc5_var is None:
         return None
     term = cvc5_var(node.symbol)
-    if term is not None and not _free_const_matches_node(term, node):
+    if term is None or not _free_const_matches_node(term, node):
         return None
+    if term.getKind() != Kind.CONSTANT:
+        raise Cvc5SerdeError(
+            f"serialized constant {node.symbol!r} names a {term.getKind().name} "
+            "in this state cache, not a constant")
+    sort = _sort_from_signature_cached(state_cache, node.sort)
+    if term.getSort() != sort:
+        raise Cvc5SerdeError(
+            f"serialized constant {node.symbol!r} has sort {sort}; this state "
+            f"cache's {node.symbol!r} has sort {term.getSort()}")
     return term
 
 
@@ -613,20 +629,41 @@ def _remember_free_const(state_cache, name: str, term: Term):
         cache[name] = term
 
 
-def _lookup_bound_var(state_cache, node: SerializedNode):
-    cache = getattr(state_cache, "cached_id_to_cvc5", None)
-    if not isinstance(cache, MutableMapping):
-        return None
-    existing = cache.get(node.symbol)
-    if existing is not None and existing.getKind() == Kind.VARIABLE:
-        return existing
-    return None
+def bound_variable(state_cache, solver, name: str, sort) -> Term:
+    """The one bound ``VARIABLE`` named ``name`` of sort ``sort``.
 
-
-def _remember_bound_var(state_cache, name: str, term: Term):
-    cache = getattr(state_cache, "cached_id_to_cvc5", None)
-    if isinstance(cache, MutableMapping):
-        cache[name] = term
+    Bound variables live in their own registry, keyed by ``(name, sort)``,
+    never in ``state_cache.cached_id_to_cvc5`` (the program-symbol cache that
+    ``StateCache.cvc5_var`` reads first): a binder can never stand in for a
+    program symbol of the same name.  Every quantifier that binds the same
+    name at the same sort gets the same cvc5 term -- whether it is lowered
+    from Boogie (``utils_cvc5.convert_expr_cvc5``) or rebuilt from a wire
+    (``deserialize_cvc5_term``) -- so a binder and its body leaves agree
+    across separate calls, as cvc5 requires.  A different sort is a different
+    variable.  The registry belongs to ``solver``; a new solver starts a new
+    one.
+    """
+    held = getattr(state_cache, "_bound_variable_registry", None)
+    if (not isinstance(held, tuple) or len(held) != 2
+            or held[0] is not solver):
+        held = (solver, {})
+        try:
+            state_cache._bound_variable_registry = held
+        except Exception:
+            # a state cache that takes no attribute: this call's binder and
+            # body still share one term (the caller's scope), later calls
+            # mint their own
+            pass
+    registry = held[1]
+    key = (str(name), sort)
+    variable = registry.get(key)
+    if variable is None:
+        variable = solver.mkVar(sort, str(name))
+        registry[key] = variable
+    if variable.getSort() != sort or variable.getKind() != Kind.VARIABLE:
+        raise Cvc5SerdeError(
+            f"bound variable registry entry for {name!r} is not a {sort} variable")
+    return variable
 
 
 def deserialize_cvc5_term(
@@ -695,20 +732,17 @@ def deserialize_cvc5_term(
                     res = solver.mkConst(_sort_from_signature_cached(state_cache, node.sort), node.symbol)
                     _remember_free_const(state_cache, node.symbol, res)
             elif node.kind == "VARIABLE":
-                # Bound variables must be rebuilt through the same registry as
-                # source conversion.  If a forall's VARIABLE_LIST and body are
+                # Bound variables are rebuilt through the same registry as
+                # source conversion (``bound_variable``, keyed by name and
+                # sort): if a forall's VARIABLE_LIST and body are
                 # deserialized from separate nodes/calls, fresh mkVar() calls
-                # with the same symbol are not interchangeable to cvc5; the
-                # body leaf is then reported as a free variable.  This is the
-                # bound-var-wins policy used by convert_expr_cvc5: cache by
-                # binder name and promote any same-name entry to VARIABLE.
-                res = _lookup_bound_var(state_cache, node)
-                if res is None:
-                    res = solver.mkVar(
-                        _sort_from_signature_cached(state_cache, node.sort),
-                        node.symbol,
-                    )
-                    _remember_bound_var(state_cache, node.symbol, res)
+                # with the same symbol are not interchangeable to cvc5 (the
+                # body leaf would be a free variable).  The registry is not
+                # the program-symbol cache, so a binder never replaces a
+                # program constant of the same name.
+                res = bound_variable(
+                    state_cache, solver, node.symbol,
+                    _sort_from_signature_cached(state_cache, node.sort))
             elif node.kind == "CONST_BITVECTOR":
                 res = solver.mkBitVector(subterm.bitwidth, int(node.value))
             elif node.kind == "CONST_BOOLEAN":
