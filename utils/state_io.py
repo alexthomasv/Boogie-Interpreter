@@ -53,13 +53,23 @@ def _decode_state_body(payload):
     return pickle.loads(zlib.decompress(payload)) if payload else None
 
 
+def _decode_iterator_payload(payload, state_cache):
+    """THE iterator-checkpoint read: texts resolve on the client it came from."""
+    if not payload:
+        return None
+    from src.state.state_store import decode_iterator_checkpoint
+
+    return decode_iterator_checkpoint(
+        payload, getattr(state_cache, "redis_runtime", None))
+
+
 def _decode_state_checkpoint(state_payload, iterator_payload, state_cache, *,
                              hydrate_iterator):
     """Bind the saved cursor before optionally restoring its native terms."""
     state = _decode_state_body(state_payload)
     if state is None:
         return None
-    iterator = _decode_state_body(iterator_payload)
+    iterator = _decode_iterator_payload(iterator_payload, state_cache)
     binder = getattr(state, "bind_iterator_checkpoint", None)
     if callable(binder):
         binder(iterator)
