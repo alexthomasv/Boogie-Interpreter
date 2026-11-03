@@ -30,7 +30,8 @@ def mutate(prog_inputs: ProgramInputs) -> ProgramInputs:
 
     new_vars = dict(prog_inputs.variables)
     new_vars[name] = new_inp
-    return ProgramInputs(variables=new_vars, extra_data=prog_inputs.extra_data)
+    return ProgramInputs(variables=new_vars, extra_data=prog_inputs.extra_data,
+                         uninitialized_memory=prog_inputs.uninitialized_memory)
 
 
 def splice(a: ProgramInputs, b: ProgramInputs) -> ProgramInputs:
@@ -45,7 +46,8 @@ def splice(a: ProgramInputs, b: ProgramInputs) -> ProgramInputs:
     for k in keys[split:]:
         src = b.variables.get(k, a.variables[k])
         new_vars[k] = copy.deepcopy(src)
-    return ProgramInputs(variables=new_vars, extra_data=a.extra_data)
+    return ProgramInputs(variables=new_vars, extra_data=a.extra_data,
+                         uninitialized_memory=a.uninitialized_memory)
 
 
 # ── Per-input-type mutators ──────────────────────────────────────────────────

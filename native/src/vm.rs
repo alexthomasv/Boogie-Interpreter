@@ -1,6 +1,6 @@
 use crate::builtins;
 use crate::builtins::int::{ZResult, Z};
-use crate::memory_map::MemoryMap;
+use crate::memory_map::{InitialContents, InitialSource, MemoryMap};
 use crate::opcodes::*;
 use crate::trace::{
     MemCellKind, TraceAccumulator, OP_READ, OP_WRITE, UNKNOWN_REASON_BIG_INT,
@@ -116,6 +116,18 @@ pub const EFFECT_CALL_KINDS: [&str; 4] = ["read", "write", "time", "memmove"];
 
 /// Indices of `VM::unmodelled_evals`.
 pub const UNMODELLED_EVAL_KINDS: [&str; 1] = ["is_external"];
+
+/// One never-written memory cell a run read (`VM::configure_uninitialized_memory`):
+/// the entry map whose initial contents it belongs to, the cell, the value
+/// it read, the pc of the first read and where the value came from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UninitRead {
+    pub map: Arc<str>,
+    pub address: i64,
+    pub value: i64,
+    pub pc: u32,
+    pub source: InitialSource,
+}
 
 /// Model memory: one map's lazy entry cells.  A cell of the map is a model
 /// cell when `model` holds it (the run stored it, fixed it, or copied it
@@ -378,6 +390,20 @@ pub struct VM {
     /// cells the input does not determine.  Counted only while memory
     /// records are written.
     pub mem_undetermined: u64,
+    /// Never-written cells have initial contents
+    /// (`configure_uninitialized_memory`): each entry map's never-written
+    /// cell reads its overlay value, else its seeded random value, else 0,
+    /// and is fixed at that value at its first read.  Off (the default):
+    /// such a cell reads 0, exactly the historical behaviour.
+    uninit_active: bool,
+    /// The random policy's seed (`None`: the zero policy).
+    pub uninit_seed: Option<u64>,
+    /// Cells the input's overlay names (over all maps).
+    pub uninit_overlay_cells: usize,
+    /// Never-written cells the run read, in first-read order, one row per
+    /// `(entry map, cell)`.
+    pub uninit_reads: Vec<UninitRead>,
+    uninit_seen: FxHashSet<(Arc<str>, i64)>,
     /// Values of the bound variables of the `Expr::ForallRange`s being
     /// evaluated, indexed by level (`Expr::BoundVar`).
     pub(crate) bound_vals: Vec<i64>,
@@ -527,6 +553,11 @@ impl VM {
             entry_cells_fixed: Vec::new(),
             unmodelled_evals: [0; 1],
             mem_undetermined: 0,
+            uninit_active: false,
+            uninit_seed: None,
+            uninit_overlay_cells: 0,
+            uninit_reads: Vec::new(),
+            uninit_seen: FxHashSet::default(),
             bound_vals: Vec::new(),
             forall_failure: None,
         }
@@ -551,6 +582,149 @@ impl VM {
             for map in self.memory_maps.iter_mut() {
                 map.unmask_elements();
             }
+        }
+    }
+
+    /// Give never-written memory cells initial contents (call after the
+    /// inputs are installed and before `begin_model_semantics`, so the
+    /// entry images carry them).  In the Boogie model a map's entry
+    /// contents are unconstrained, so a cell no input, static or store
+    /// initialized holds an arbitrary value: every map that exists now
+    /// reads such a cell as its `overlay` value (map owner, address, value;
+    /// a value of the map's element width), else, with `random_seed`, the
+    /// seeded random value of (map, cell), else 0.  A cell is fixed at its
+    /// first read (`uninit_reads`), so later reads see the same value.  In
+    /// interpreter memory an overlay value is the cell's element value (it
+    /// must fit the element width); in model memory (`set_model_semantics`,
+    /// integer encoding: call that first) an overlay cell is the model's
+    /// entry cell `M[p]` itself, any integer, read whole by a load of any
+    /// width (`fix_entry_cell`), while the random and zero policies give the
+    /// entry image's bytes, typed at the first load like an input's.  An
+    /// overlay cell of a variable without a map, a cell the inputs already
+    /// initialize, a value outside the element width (interpreter memory) or
+    /// one cell named with two values is an error.
+    pub fn configure_uninitialized_memory(
+        &mut self,
+        random_seed: Option<u64>,
+        overlay: &[(VarId, i64, i64)],
+    ) -> Result<(), String> {
+        let mut per_map: FxHashMap<usize, FxHashMap<i64, i64>> = FxHashMap::default();
+        for &(var_id, address, value) in overlay {
+            let name = self.var_names.get(var_id as usize).unwrap_or("?").to_string();
+            let Some(&map_idx) = self.var_to_map.get(&var_id) else {
+                return Err(format!(
+                    "uninitialized-memory overlay names {name}, which has no memory map at entry"
+                ));
+            };
+            let map = &self.memory_maps[map_idx];
+            let cell = map.cell_address(address);
+            let ew = map.element_bit_width;
+            if !self.model_memory && ew < 64 && !(0..(1i64 << ew)).contains(&value) {
+                return Err(format!(
+                    "uninitialized-memory overlay value {value} of {name}[{address}] is not a \
+                     {ew}-bit cell value (0..{}); only model memory (model semantics, \
+                     integer encoding) holds any integer in a cell",
+                    (1i64 << ew) - 1
+                ));
+            }
+            if map.is_initialized(cell) {
+                return Err(format!(
+                    "uninitialized-memory overlay names {name}[{address}], which the inputs \
+                     initialize (it holds {})",
+                    map.get(cell)
+                ));
+            }
+            if let Some(previous) = per_map.entry(map_idx).or_default().insert(cell, value) {
+                if previous != value {
+                    return Err(format!(
+                        "uninitialized-memory overlay names {name}[{address}] twice, with \
+                         {previous} and {value}"
+                    ));
+                }
+            }
+        }
+        self.uninit_overlay_cells = per_map.values().map(|cells| cells.len()).sum();
+        for map_idx in 0..self.memory_maps.len() {
+            let map = &self.memory_maps[map_idx];
+            let initial = InitialContents::new(
+                &map.name,
+                per_map.remove(&map_idx).unwrap_or_default(),
+                random_seed,
+                map.element_bit_width,
+            );
+            self.memory_maps[map_idx].set_initial(Some(Arc::new(initial)));
+        }
+        self.uninit_active = true;
+        self.uninit_seed = random_seed;
+        self.uninit_reads.clear();
+        self.uninit_seen.clear();
+        Ok(())
+    }
+
+    /// Whether never-written cells have initial contents
+    /// (`configure_uninitialized_memory`).
+    pub fn is_uninitialized_memory_configured(&self) -> bool {
+        self.uninit_active
+    }
+
+    /// Record the first read of never-written cell `cell` of `initial`'s
+    /// entry map (one row per entry map and cell).
+    fn note_uninit_read(
+        &mut self,
+        initial: &Arc<InitialContents>,
+        cell: i64,
+        value: i64,
+        source: InitialSource,
+    ) {
+        if self.uninit_seen.insert((Arc::clone(&initial.origin), cell)) {
+            self.uninit_reads.push(UninitRead {
+                map: Arc::clone(&initial.origin),
+                address: cell,
+                value,
+                pc: self.pc,
+                source,
+            });
+        }
+    }
+
+    /// Interpreter memory: fix every never-written cell of
+    /// `start..start + count` of map `map_idx` at its initial value before
+    /// the run reads it (a load, or a memcpy/memmove source).  The cell is
+    /// written from then on, so later reads (and copies) see the same value.
+    /// A traced run records a nonzero random-policy value `X`: it is not part
+    /// of the recorded entry state (a re-run with the reads as an overlay
+    /// makes it one).  An overlay cell is an entry cell of the recorded entry
+    /// state (`seed_initial_trace`), so its fix records nothing.
+    fn fix_uninit_cells(&mut self, map_idx: usize, start: i64, count: i64) {
+        let Some(initial) = self.memory_maps[map_idx].initial().cloned() else {
+            return;
+        };
+        for i in 0..count.max(0) {
+            let map = &self.memory_maps[map_idx];
+            let cell = map.cell_address(start.wrapping_add(i));
+            if map.is_initialized(cell) {
+                continue;
+            }
+            let (raw, source) = initial.value(cell);
+            let value = raw & map.element_mask();
+            self.memory_maps[map_idx].set(cell, value);
+            self.note_uninit_read(&initial, cell, value, source);
+            if value != 0 && source != InitialSource::Overlay && self.mem_tracing() {
+                self.mem_undetermined += 1;
+                let owner = self.map_owner[map_idx];
+                self.trace
+                    .record_mem_cell(MemCellKind::Undetermined, owner, self.pc, cell, value);
+            }
+        }
+    }
+
+    /// A preserve-merge from `src_idx` makes map `dst_idx` (a havocked
+    /// contract result) equal to the source outside the written region, so
+    /// its never-written cells read the source's initial contents.
+    fn adopt_initial_contents(&mut self, dst_idx: usize, src_idx: usize) {
+        if self.uninit_active && dst_idx != src_idx {
+            let initial = self.memory_maps[src_idx].initial().cloned();
+            self.memory_maps[dst_idx].set_initial(initial);
         }
     }
 
@@ -618,12 +792,20 @@ impl VM {
             Some(Some(lazy)) if !lazy.is_model(cell) => lazy.origin,
             _ => return self.memory_maps[map_idx].get(cell),
         };
+        // A never-written cell the input's overlay names is an entry cell of
+        // the recorded entry state (`seed_initial_trace`): fixing it at its
+        // overlay value determines nothing new.
+        let overlay_entry_cell = self.uninit_active
+            && self.entry_images.get(&origin).is_some_and(|image| {
+                !image.is_initialized(cell)
+                    && image.initial().is_some_and(|i| i.overlay.contains_key(&cell))
+            });
         let value = self.fix_entry_cell(origin, cell, bit_width);
         self.memory_maps[map_idx].set(cell, value);
         if let Some(lazy) = self.lazy[map_idx].as_mut() {
             lazy.model.set(cell, 1);
         }
-        if self.mem_tracing() {
+        if self.mem_tracing() && !overlay_entry_cell {
             // A traced run that fixes an entry cell is not a run from its
             // recorded entry state: the cell's value is recorded undetermined.
             self.mem_undetermined += 1;
@@ -635,12 +817,45 @@ impl VM {
     }
 
     /// The value entry cell `(origin, cell)` is fixed at: the value it was
-    /// fixed at before, else the interpreter's byte-level load of
-    /// `bit_width` from the origin's entry image (recorded in
-    /// `entry_cells_fixed`).
+    /// fixed at before, else (a never-written cell the input's
+    /// uninitialized-memory overlay names) that overlay value whole, else
+    /// the interpreter's byte-level load of `bit_width` from the origin's
+    /// entry image, whose never-written cells read their initial contents
+    /// (recorded in `entry_cells_fixed`).
     fn fix_entry_cell(&mut self, origin: usize, cell: i64, bit_width: u8) -> i64 {
         if let Some(&value) = self.entry_fixed.get(&(origin, cell)) {
             return value;
+        }
+        if self.uninit_active {
+            // The image cells this fix reads that no input initialized
+            // read their initial contents (`configure_uninitialized_memory`).
+            let image = &self.entry_images[&origin];
+            if let Some(initial) = image.initial().cloned() {
+                let ew = image.element_bit_width;
+                let bw = if bit_width == 0 { ew } else { bit_width };
+                if !image.is_initialized(cell) {
+                    if let Some(&value) = initial.overlay.get(&cell) {
+                        // An overlay cell is the model's entry cell M[cell]
+                        // itself (any integer), read whole at any width.
+                        self.note_uninit_read(&initial, cell, value, InitialSource::Overlay);
+                        self.entry_fixed.insert((origin, cell), value);
+                        self.entry_cells_fixed
+                            .push((self.map_owner[origin], cell, bw, value));
+                        return value;
+                    }
+                }
+                let cells = if bw <= ew { 1 } else { (bw / ew) as i64 };
+                let mut read = Vec::new();
+                for i in 0..cells {
+                    let c = image.cell_address(cell.wrapping_add(i));
+                    if !image.is_initialized(c) {
+                        read.push((c, image.get(c), initial.value(c).1));
+                    }
+                }
+                for (c, value, source) in read {
+                    self.note_uninit_read(&initial, c, value, source);
+                }
+            }
         }
         let image = &self.entry_images[&origin];
         let ew = image.element_bit_width;
@@ -1413,17 +1628,30 @@ impl VM {
         }
     }
 
-    /// The initialized cells of `map_idx` selected by `keep`, sorted (the
-    /// cell set a preserve-merge from that map may change).
+    /// The initialized cells of `map_idx` selected by `keep`, and its
+    /// never-written cells the input's overlay names (entry cells of the
+    /// recorded entry state, which the destination's adopted initial
+    /// contents read), sorted (the cell set a preserve-merge from that map
+    /// may change).
     fn initialized_cells_where(&self, map_idx: usize, keep: impl Fn(i64) -> bool) -> Vec<i64> {
         if !self.mem_tracing() {
             return Vec::new();
         }
-        let mut cells: Vec<i64> = self.memory_maps[map_idx]
+        let map = &self.memory_maps[map_idx];
+        let mut cells: Vec<i64> = map
             .iter_init()
             .map(|(address, _)| address)
             .filter(|address| keep(*address))
             .collect();
+        if let Some(initial) = map.initial() {
+            cells.extend(
+                initial
+                    .overlay
+                    .keys()
+                    .copied()
+                    .filter(|cell| keep(*cell) && !map.is_initialized(*cell)),
+            );
+        }
         cells.sort_unstable();
         cells
     }
@@ -1482,6 +1710,17 @@ impl VM {
                 let (index_bw, element_bw) = (map.index_bit_width, map.element_bit_width);
                 let traced_bw = self.traced_element_bits(map);
                 let mut cells: Vec<(i64, i64)> = map.iter_init().collect();
+                // A never-written cell the input's overlay names is an entry
+                // cell holding its overlay value (`configure_uninitialized_memory`).
+                if let Some(initial) = map.initial() {
+                    cells.extend(
+                        initial
+                            .overlay
+                            .iter()
+                            .filter(|(cell, _)| !map.is_initialized(**cell))
+                            .map(|(cell, value)| (*cell, *value & map.element_mask())),
+                    );
+                }
                 cells.sort_unstable();
                 self.trace
                     .record_mem_declare(owner, 0, entry_block_id, index_bw, traced_bw);
@@ -1705,6 +1944,8 @@ impl VM {
                 self.model_fix_range(map_idx, src_base, len);
                 let start = self.memory_maps[map_idx].cell_address(dst_base);
                 self.model_mark(map_idx, start, len);
+            } else if self.uninit_active {
+                self.fix_uninit_cells(map_idx, src_base, len);
             }
             self.memory_maps[map_idx].move_range(src_base, dst_base, len);
             // `move_range` is a no-op when either range end overflows.
@@ -2252,6 +2493,7 @@ impl VM {
                     let changed = self.initialized_cells_where(src_idx, |a| a < dst_val);
                     let (dst_map, src_map) = two_maps(&mut self.memory_maps, dst_idx, src_idx);
                     dst_map.merge_below(src_map, dst_val);
+                    self.adopt_initial_contents(dst_idx, src_idx);
                     self.trace_mem_copy_cells(dst_idx, src_idx, &changed);
                 }
             }
@@ -2272,6 +2514,7 @@ impl VM {
                     let changed = self.initialized_cells_where(src_idx, |a| a >= boundary);
                     let (dst_map, src_map) = two_maps(&mut self.memory_maps, dst_idx, src_idx);
                     dst_map.merge_from(src_map, boundary);
+                    self.adopt_initial_contents(dst_idx, src_idx);
                     self.trace_mem_copy_cells(dst_idx, src_idx, &changed);
                 }
             }
@@ -2293,6 +2536,8 @@ impl VM {
                     self.model_fix_range(src_idx, src_val, len_val);
                     let start = self.memory_maps[dst_idx].cell_address(dst_val);
                     self.model_mark(dst_idx, start, len_val);
+                } else if self.uninit_active {
+                    self.fix_uninit_cells(src_idx, src_val, len_val);
                 }
                 if src_idx == dst_idx {
                     self.memory_maps[dst_idx].move_range_all_init(src_val, dst_val, len_val);
@@ -2315,6 +2560,7 @@ impl VM {
                     let changed = self.initialized_cells_where(src_idx, |a| a < dst_val);
                     let (dst_map, src_map) = two_maps(&mut self.memory_maps, dst_idx, src_idx);
                     dst_map.merge_below(src_map, dst_val);
+                    self.adopt_initial_contents(dst_idx, src_idx);
                     self.trace_mem_copy_cells(dst_idx, src_idx, &changed);
                 }
             }
@@ -2335,6 +2581,7 @@ impl VM {
                     let changed = self.initialized_cells_where(src_idx, |a| a >= boundary);
                     let (dst_map, src_map) = two_maps(&mut self.memory_maps, dst_idx, src_idx);
                     dst_map.merge_from(src_map, boundary);
+                    self.adopt_initial_contents(dst_idx, src_idx);
                     self.trace_mem_copy_cells(dst_idx, src_idx, &changed);
                 }
             }
@@ -2955,6 +3202,9 @@ impl VM {
                     return EvalResult::Scalar(self.model_load(map_idx, cell, *bit_width));
                 }
                 if bw <= ew {
+                    if self.uninit_active {
+                        self.fix_uninit_cells(map_idx, idx_val, 1);
+                    }
                     // Single cell; mask to bw bits for a sub-element load ($load.i1).
                     let raw = self.memory_maps[map_idx].get(idx_val);
                     let v = if bw < ew {
@@ -2965,6 +3215,9 @@ impl VM {
                     EvalResult::Scalar(v)
                 } else {
                     let count = (bw / ew) as u32;
+                    if self.uninit_active {
+                        self.fix_uninit_cells(map_idx, idx_val, count as i64);
+                    }
                     EvalResult::Scalar(
                         self.memory_maps[map_idx].load_wide(idx_val, count, ew as u32),
                     )
@@ -5420,5 +5673,346 @@ mod tests {
         assert_eq!(preserve_ge_boundary(100, 0), 100);
         assert_eq!(preserve_ge_boundary(100, -2), 100);
         assert_eq!(preserve_ge_boundary(-7, -1), -7);
+    }
+
+    // ---- never-written cells' initial contents (configure_uninitialized_memory)
+
+    #[test]
+    fn uninitialized_zero_default_reads_zero_and_records_nothing() {
+        let body = vec![load_into(2, 0, 1_300, 8), load_into(3, 0, 1_300, 16)];
+        let (vm, status) = run_audit_program(body, |_vm: &mut VM| {});
+        assert!(matches!(status, ExecutionStatus::Completed), "{:?}", status);
+        assert_eq!(vm.get_scalar_silent(2), 0);
+        assert_eq!(vm.get_scalar_silent(3), 0);
+        assert!(!vm.is_uninitialized_memory_configured());
+        assert!(vm.uninit_reads.is_empty());
+        assert!(vm.memory_maps.iter().all(|m| m.initial().is_none()));
+        // the load did not initialize the cell (historical init set)
+        assert!(!vm.memory_maps[0].is_initialized(1_300));
+    }
+
+    #[test]
+    fn uninitialized_overlay_is_read_and_recorded_at_the_first_load() {
+        let body = vec![
+            load_into(2, 0, 1_300, 16),
+            load_into(3, 0, 1_300, 8),
+            load_into(4, 0, 1_302, 8),
+        ];
+        let (vm, status) = run_audit_program(body, |vm: &mut VM| {
+            vm.configure_uninitialized_memory(None, &[(0, 1_300, 0x98), (0, 1_301, 0x08)])
+                .unwrap();
+        });
+        assert!(matches!(status, ExecutionStatus::Completed), "{:?}", status);
+        assert_eq!(vm.get_scalar_silent(2), 2_200);
+        assert_eq!(vm.get_scalar_silent(3), 0x98);
+        assert_eq!(vm.get_scalar_silent(4), 0);
+        let rows: Vec<(&str, i64, i64, u32, InitialSource)> = vm
+            .uninit_reads
+            .iter()
+            .map(|r| (&*r.map, r.address, r.value, r.pc, r.source))
+            .collect();
+        assert_eq!(
+            rows,
+            vec![
+                ("$M", 1_300, 0x98, 10, InitialSource::Overlay),
+                ("$M", 1_301, 0x08, 10, InitialSource::Overlay),
+                ("$M", 1_302, 0, 12, InitialSource::Zero),
+            ]
+        );
+        assert_eq!(vm.uninit_overlay_cells, 2);
+        // fixed at the first read: the cell is written from then on
+        assert!(vm.memory_maps[0].is_initialized(1_300));
+    }
+
+    #[test]
+    fn uninitialized_write_then_read_ignores_the_overlay() {
+        let body = vec![
+            Stmt::Assign1 {
+                lhs: 0,
+                rhs: store(0, 1_300, 0x11, 8),
+            },
+            load_into(2, 0, 1_300, 8),
+        ];
+        let (vm, status) = run_audit_program(body, |vm: &mut VM| {
+            vm.configure_uninitialized_memory(Some(7), &[(0, 1_300, 0x98)]).unwrap();
+        });
+        assert!(matches!(status, ExecutionStatus::Completed), "{:?}", status);
+        assert_eq!(vm.get_scalar_silent(2), 0x11);
+        assert!(vm.uninit_reads.is_empty());
+    }
+
+    #[test]
+    fn uninitialized_random_is_memoized_per_cell_and_deterministic_by_seed() {
+        let run = |seed: u64| {
+            let body = vec![
+                load_into(2, 0, 1_300, 8),
+                // a copy of the map reads the same never-written cells
+                Stmt::Assign1 {
+                    lhs: 1,
+                    rhs: Expr::Var(0),
+                },
+                load_into(3, 1, 1_300, 8),
+                load_into(4, 1, 1_301, 8),
+                load_into(5, 0, 1_301, 8),
+            ];
+            let (vm, status) = run_audit_program(body, |vm: &mut VM| {
+                vm.configure_uninitialized_memory(Some(seed), &[]).unwrap();
+            });
+            assert!(matches!(status, ExecutionStatus::Completed), "{:?}", status);
+            vm
+        };
+        let a = run(42);
+        let b = run(42);
+        assert_eq!(a.get_scalar_silent(2), a.get_scalar_silent(3));
+        assert_eq!(a.get_scalar_silent(4), a.get_scalar_silent(5));
+        for vid in 2..6 {
+            assert_eq!(a.get_scalar_silent(vid), b.get_scalar_silent(vid));
+        }
+        assert_eq!(a.uninit_reads, b.uninit_reads);
+        // one row per (entry map, cell): the copy's reads are the same cells
+        assert_eq!(
+            a.uninit_reads.iter().map(|r| (&*r.map, r.address)).collect::<Vec<_>>(),
+            vec![("$M", 1_300), ("$M", 1_301)]
+        );
+        assert!(a.uninit_reads.iter().all(|r| r.source == InitialSource::Random));
+        let values: Vec<i64> = (0..64).map(|s| run(s).get_scalar_silent(2)).collect();
+        assert!(values.iter().any(|v| *v != values[0]), "the seed matters");
+    }
+
+    #[test]
+    fn uninitialized_memcpy_source_and_preserve_merge_carry_initial_values() {
+        let body = vec![
+            // $N := havoc; memcpy($N <- $M[1300..1302) at 100); preserve the rest of $M
+            Stmt::Havoc { vars: vec![1] },
+            Stmt::QuantMemcpyWrite {
+                m_ret: 1,
+                m_src: 0,
+                dst: 2,
+                src: 3,
+                len: 4,
+            },
+            Stmt::QuantMemcpyPreserveLt {
+                m_ret: 1,
+                m_src: 0,
+                dst: 2,
+            },
+            Stmt::QuantMemcpyPreserveGe {
+                m_ret: 1,
+                m_src: 0,
+                dst: 2,
+                len: 4,
+            },
+            load_into(5, 1, 50, 8),
+        ];
+        let (vm, status) = run_audit_program(body, |vm: &mut VM| {
+            vm.set_scalar(2, 100, true);
+            vm.set_scalar(3, 1_300, true);
+            vm.set_scalar(4, 2, true);
+            vm.configure_uninitialized_memory(None, &[(0, 1_300, 0x98), (0, 50, 0x77)])
+                .unwrap();
+        });
+        assert!(matches!(status, ExecutionStatus::Completed), "{:?}", status);
+        assert_eq!(vm.memory_maps[1].get(100), 0x98);
+        assert_eq!(vm.memory_maps[1].get(101), 0);
+        // $N below the written region equals $M: its never-written cell 50
+        // reads $M's initial value
+        assert_eq!(vm.get_scalar_silent(5), 0x77);
+    }
+
+    #[test]
+    fn uninitialized_overlay_errors_are_exact() {
+        let program_vm = |entry: &dyn Fn(&mut VM) -> Result<(), String>| {
+            let mut program = test_program();
+            program.var_names = Arc::new(NameTable::from(vec!["$M".to_string(), "$y".to_string()]));
+            program.rebuild_runtime_name_index();
+            let mut vm = VM::new_no_trace(&program);
+            vm.init_memory_map(0, "$M".to_string(), 64, 8);
+            vm.memory_maps[0].set(5, 1);
+            entry(&mut vm)
+        };
+        let err = program_vm(&|vm| vm.configure_uninitialized_memory(None, &[(0, 5, 2)]))
+            .unwrap_err();
+        assert!(err.contains("$M[5], which the inputs initialize (it holds 1)"), "{err}");
+        let err = program_vm(&|vm| vm.configure_uninitialized_memory(None, &[(0, 6, 256)]))
+            .unwrap_err();
+        assert!(err.contains("is not a 8-bit cell value"), "{err}");
+        let err = program_vm(&|vm| {
+            vm.configure_uninitialized_memory(None, &[(0, 6, 1), (0, 6, 2)])
+        })
+        .unwrap_err();
+        assert!(err.contains("twice, with 1 and 2"), "{err}");
+        let err = program_vm(&|vm| vm.configure_uninitialized_memory(None, &[(1, 6, 1)]))
+            .unwrap_err();
+        assert!(err.contains("$y, which has no memory map at entry"), "{err}");
+    }
+
+    /// With initial contents a map's view is wider than its initialized
+    /// cells: every replayed cell reads the VM's value (`get`, initial
+    /// contents included) and every nonzero initialized VM cell is replayed.
+    fn assert_replay_matches_vm_view(
+        vm: &VM,
+        replayed: &FxHashMap<u32, FxHashMap<i64, ReplayedCell>>,
+    ) {
+        for (map_idx, map) in vm.memory_maps.iter().enumerate() {
+            let cells = replayed.get(&vm.map_owner[map_idx]).expect("every map is declared");
+            for (address, cell) in cells {
+                assert_eq!(map.get(*address), cell.cell, "map {} cell {}", map.name, address);
+            }
+            for (address, value) in map.iter_init().filter(|(_, v)| *v != 0) {
+                assert_eq!(
+                    cells.get(&address).map(|c| c.cell),
+                    Some(value),
+                    "map {} cell {}",
+                    map.name,
+                    address
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn uninitialized_traced_run_records_overlay_cells_in_the_entry_state() {
+        let body = vec![load_into(2, 0, 1_300, 8), load_into(3, 0, 1_301, 8)];
+        let (vm, records) = run_memory_program(body, SemanticsMode::Int, |vm: &mut VM| {
+            vm.configure_uninitialized_memory(None, &[(0, 1_300, 0x98)]).unwrap();
+        });
+        assert_eq!(vm.get_scalar_silent(2), 0x98);
+        // the overlay cell is an entry cell (N at the entry snapshot); its
+        // first read records nothing, nor does the zero-policy cell's
+        assert!(cell_records(&records, 0).contains(&(b'N', 0, 1_300, 0x98)));
+        assert!(cell_records(&records, 10).is_empty());
+        assert!(cell_records(&records, 11).is_empty());
+        assert_eq!(vm.mem_undetermined, 0);
+        let replayed = replay_memory_records(&records);
+        assert_replay_matches_vm_view(&vm, &replayed);
+    }
+
+    #[test]
+    fn uninitialized_traced_model_memory_overlay_cell_is_determined() {
+        let body = vec![load_into(2, 0, 1_300, 16)];
+        let (vm, records) = run_memory_program(body, SemanticsMode::Int, |vm: &mut VM| {
+            vm.set_model_semantics(true, SemanticsMode::Int);
+            vm.configure_uninitialized_memory(None, &[(0, 1_300, 2_200)]).unwrap();
+            vm.begin_model_semantics(&[]).unwrap();
+        });
+        assert_eq!(vm.get_scalar_silent(2), 2_200);
+        assert!(cell_records(&records, 0).contains(&(b'N', 0, 1_300, 2_200)));
+        assert!(cell_records(&records, 10).is_empty());
+        assert_eq!(vm.mem_undetermined, 0);
+        assert_eq!(vm.entry_cells_fixed, vec![(0, 1_300, 16, 2_200)]);
+    }
+
+    #[test]
+    fn uninitialized_traced_run_records_a_random_fixed_cell_undetermined() {
+        let body = vec![load_into(2, 0, 1_300, 8)];
+        let (vm, records) = run_memory_program(body, SemanticsMode::Int, |vm: &mut VM| {
+            vm.configure_uninitialized_memory(Some(3), &[]).unwrap();
+        });
+        let value = vm.get_scalar_silent(2);
+        assert_eq!(vm.uninit_reads[0].value, value);
+        if value != 0 {
+            // not part of the recorded entry state: X
+            assert_eq!(cell_records(&records, 10), vec![(b'X', 0, 1_300, value)]);
+            assert_eq!(vm.mem_undetermined, 1);
+        }
+        let replayed = replay_memory_records(&records);
+        assert_replay_matches_vm_view(&vm, &replayed);
+    }
+
+    #[test]
+    fn uninitialized_traced_preserve_merge_carries_overlay_entry_cells() {
+        let body = vec![
+            Stmt::Havoc { vars: vec![1] },
+            Stmt::QuantMemsetWrite {
+                m_ret: 1,
+                dst: 2,
+                len: 3,
+                val: 4,
+            },
+            Stmt::QuantMemsetPreserveLt {
+                m_ret: 1,
+                m_src: 0,
+                dst: 2,
+            },
+            Stmt::QuantMemsetPreserveGe {
+                m_ret: 1,
+                m_src: 0,
+                dst: 2,
+                len: 3,
+            },
+            load_into(5, 1, 50, 8),
+        ];
+        let (vm, records) = run_memory_program(body, SemanticsMode::Bv, |vm: &mut VM| {
+            vm.set_scalar(2, 100, true);
+            vm.set_scalar(3, 4, true);
+            vm.set_scalar(4, 0x11, true);
+            vm.configure_uninitialized_memory(None, &[(0, 50, 0x77), (0, 1_300, 0x98)])
+                .unwrap();
+        });
+        // $N below the memset region equals $M: its cell 50 reads $M's
+        // overlay value, and the trace says so (Y from $M's entry cell)
+        assert_eq!(vm.get_scalar_silent(5), 0x77);
+        assert_eq!(vm.mem_undetermined, 0);
+        let replayed = replay_memory_records(&records);
+        assert_eq!(replayed[&1][&50].cell, 0x77);
+        assert_eq!(replayed[&1][&1_300].cell, 0x98);
+        assert_replay_matches_vm_view(&vm, &replayed);
+    }
+
+    #[test]
+    fn uninitialized_model_memory_overlay_is_the_models_entry_cell() {
+        // X1D's shape: a byte load of the never-written shadow cell reads the
+        // model's M[1300] = 2200 (an integer-encoding cell holds any integer)
+        let body = vec![load_into(2, 0, 1_300, 8), load_into(3, 0, 1_300, 16)];
+        let (vm, status) = run_audit_program(body, |vm: &mut VM| {
+            vm.set_model_semantics(true, SemanticsMode::Int);
+            install_pointer_bytes(vm);
+            vm.configure_uninitialized_memory(None, &[(0, 1_300, 2_200)]).unwrap();
+            vm.begin_model_semantics(&[]).unwrap();
+        });
+        assert!(matches!(status, ExecutionStatus::Completed), "{:?}", status);
+        assert_eq!(vm.get_scalar_silent(2), 2_200);
+        assert_eq!(vm.get_scalar_silent(3), 2_200);
+        // the traced re-run's entry_cells overlay carries it
+        assert_eq!(vm.entry_cells_fixed, vec![(0, 1_300, 8, 2_200)]);
+        assert_eq!(
+            vm.uninit_reads
+                .iter()
+                .map(|r| (r.address, r.value, r.source))
+                .collect::<Vec<_>>(),
+            vec![(1_300, 2_200, InitialSource::Overlay)]
+        );
+    }
+
+    #[test]
+    fn uninitialized_model_memory_random_bytes_are_typed_at_the_first_load() {
+        let body = vec![load_into(2, 0, 1_300, 16), load_into(3, 0, 1_300, 8)];
+        let (vm, status) = run_audit_program(body, |vm: &mut VM| {
+            vm.set_model_semantics(true, SemanticsMode::Int);
+            install_pointer_bytes(vm);
+            vm.configure_uninitialized_memory(Some(11), &[]).unwrap();
+            vm.begin_model_semantics(&[]).unwrap();
+        });
+        assert!(matches!(status, ExecutionStatus::Completed), "{:?}", status);
+        let bytes: Vec<i64> = vm.uninit_reads.iter().map(|r| r.value).collect();
+        assert_eq!(
+            vm.uninit_reads.iter().map(|r| r.address).collect::<Vec<_>>(),
+            vec![1_300, 1_301]
+        );
+        assert_eq!(vm.get_scalar_silent(2), bytes[0] | (bytes[1] << 8));
+        assert_eq!(vm.get_scalar_silent(3), vm.get_scalar_silent(2));
+    }
+
+    #[test]
+    fn uninitialized_interpreter_memory_overlay_must_fit_the_element() {
+        let mut program = test_program();
+        program.var_names = Arc::new(NameTable::from(vec!["$M".to_string(), "$y".to_string()]));
+        program.rebuild_runtime_name_index();
+        let mut vm = VM::new_no_trace(&program);
+        vm.init_memory_map(0, "$M".to_string(), 64, 8);
+        let err = vm
+            .configure_uninitialized_memory(None, &[(0, 1_300, 2_200)])
+            .unwrap_err();
+        assert!(err.contains("only model memory"), "{err}");
     }
 }

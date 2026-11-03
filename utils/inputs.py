@@ -106,6 +106,96 @@ class Input:
         return [f for f in self.struct if 'value' in f]
 
 
+#: Policies for the initial value of a never-written memory cell
+#: (``UninitializedMemory.policy``).
+UNINITIALIZED_POLICIES = ("zero", "random")
+_I64_MIN, _I64_MAX = -(1 << 63), (1 << 63) - 1
+
+
+@dataclass(frozen=True)
+class UninitializedMemory:
+    """Initial values of never-written memory cells for one execution.
+
+    In the Boogie model a memory map's entry contents are unconstrained: a
+    cell no input, static or store initialized holds an arbitrary value that
+    every read before the first write observes.  Without this (the default,
+    ``ProgramInputs.uninitialized_memory is None``) the interpreter reads such
+    a cell as 0.  With it, the cell reads its ``overlay`` value
+    (``(map, address, value)``, the map named by its entry variable, e.g.
+    ``$M.0.shadow``), else under ``policy="random"`` the value the seeded
+    random function gives ``(seed, map, cell)`` (an element-width value),
+    else 0; the run is fixed at that value from the first read on.  In the
+    interpreter's byte-level memory an overlay value is the cell's element
+    value and must fit the element width; in model memory (``model_semantics``
+    runs of an integer-encoding package: the root-refutation confirmation)
+    an overlay cell is the model's entry cell ``M[p]`` itself, any integer,
+    read whole by a load of any width.  The native result then carries ``uninitialized_memory``
+    (this configuration) and ``uninitialized_reads`` (every never-written
+    cell the run read, with its value, first-read pc and source).  An overlay
+    cell an input already initializes is an error, not an override.
+
+    ``.input`` files state it with directives (``input_parser``)::
+
+        // @uninitialized_policy random 12345
+        // @uninitialized $M.0.shadow[1300] = 0x98
+    """
+
+    policy: str = "zero"
+    seed: int | None = None
+    overlay: tuple = ()
+
+    def __post_init__(self):
+        if self.policy not in UNINITIALIZED_POLICIES:
+            raise ValueError(
+                f"uninitialized-memory policy must be one of "
+                f"{', '.join(UNINITIALIZED_POLICIES)}, got {self.policy!r}")
+        if self.policy == "random":
+            if type(self.seed) is not int or not 0 <= self.seed < (1 << 64):
+                raise ValueError(
+                    "uninitialized-memory policy 'random' needs a seed in [0, 2^64)")
+        elif self.seed is not None:
+            raise ValueError("an uninitialized-memory seed applies only to policy 'random'")
+        cells: dict[tuple[str, int], int] = {}
+        for row in self.overlay:
+            if (type(row) is not tuple or len(row) != 3 or type(row[0]) is not str
+                    or not row[0] or type(row[1]) is not int or type(row[2]) is not int):
+                raise ValueError(
+                    "an uninitialized-memory overlay row is (map name, address, value)")
+            map_name, address, value = row
+            if not (_I64_MIN <= address <= _I64_MAX and _I64_MIN <= value <= _I64_MAX):
+                raise ValueError(
+                    f"uninitialized-memory overlay {map_name}[{address}] = {value} "
+                    "is outside 64 bits")
+            previous = cells.setdefault((map_name, address), value)
+            if previous != value:
+                raise ValueError(
+                    f"uninitialized-memory overlay names {map_name}[{address}] twice, "
+                    f"with {previous} and {value}")
+        object.__setattr__(self, "overlay", tuple(
+            (m, a, v) for (m, a), v in sorted(cells.items())))
+
+    @classmethod
+    def from_overlay(cls, overlay, *, policy: str = "zero", seed: int | None = None):
+        """From ``{map: {address: value}}`` (or ``(map, address, value)`` rows)."""
+        if isinstance(overlay, dict):
+            rows = [(str(m), int(a), int(v))
+                    for m, cells in overlay.items() for a, v in dict(cells).items()]
+        else:
+            rows = [(str(m), int(a), int(v)) for m, a, v in overlay]
+        return cls(policy=policy, seed=seed, overlay=tuple(rows))
+
+    def payload(self) -> dict:
+        """Canonical JSON form (the input digest and records carry it)."""
+        return {"policy": self.policy, "seed": self.seed,
+                "overlay": [list(row) for row in self.overlay]}
+
+    def native_kwargs(self) -> dict:
+        """``swoosh_interp.execute_inputs`` keyword arguments."""
+        return {"uninitialized_policy": self.policy,
+                "uninitialized_seed": self.seed,
+                "uninitialized_overlay": list(self.overlay)}
+
+
 class ProgramInputs:
     """Canonical input payload passed to the native interpreter.
 
@@ -113,10 +203,16 @@ class ProgramInputs:
     program exposes ``name.shadow`` for a supplied input, ``variables`` must
     contain a separate ``Input`` under that exact key with the same payload
     kind. The native boundary rejects omitted or structurally mismatched
-    shadow rows.
+    shadow rows.  ``uninitialized_memory`` (``UninitializedMemory``; ``None``:
+    a never-written cell reads 0) gives never-written memory cells their
+    initial values.
     """
 
-    def __init__(self, variables: dict[str, Input], extra_data: bytes | None = None):
+    #: (class default: objects pickled before the field existed read None)
+    uninitialized_memory = None
+
+    def __init__(self, variables: dict[str, Input], extra_data: bytes | None = None,
+                 uninitialized_memory: UninitializedMemory | None = None):
         if type(variables) is not dict:
             raise TypeError("ProgramInputs.variables must be a dict")
         for name, value in variables.items():
@@ -133,8 +229,13 @@ class ProgramInputs:
                     f"{value.name!r}")
         if extra_data is not None and type(extra_data) is not bytes:
             raise TypeError("ProgramInputs.extra_data must be bytes or None")
+        if (uninitialized_memory is not None
+                and type(uninitialized_memory) is not UninitializedMemory):
+            raise TypeError(
+                "ProgramInputs.uninitialized_memory must be UninitializedMemory or None")
         self.variables = dict(variables)
         self.extra_data = extra_data
+        self.uninitialized_memory = uninitialized_memory
 
 
 def complete_declared_shadow_inputs(
@@ -181,7 +282,8 @@ def complete_shadow_lanes(
         clone = copy.deepcopy(variables[base_name])
         clone.name = shadow_name
         variables[shadow_name] = clone
-    return ProgramInputs(variables, extra_data=program_inputs.extra_data)
+    return ProgramInputs(variables, extra_data=program_inputs.extra_data,
+                         uninitialized_memory=program_inputs.uninitialized_memory)
 
 
 # ---------------------------------------------------------------------------

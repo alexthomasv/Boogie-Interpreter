@@ -483,6 +483,30 @@ fn finish_vm_result(
     )?;
     // Memory-state records whose cell does not hold the program value.
     result.set_item("mem_undetermined", vm.mem_undetermined)?;
+    if vm.is_uninitialized_memory_configured() {
+        // Initial contents of never-written cells: the configuration (so a
+        // replay is reproducible) and every never-written cell the run read
+        // (first read; `map` is the entry map the overlay names it by).
+        let config = PyDict::new_bound(py);
+        config.set_item(
+            "policy",
+            if vm.uninit_seed.is_some() { "random" } else { "zero" },
+        )?;
+        config.set_item("seed", vm.uninit_seed)?;
+        config.set_item("overlay_cells", vm.uninit_overlay_cells)?;
+        result.set_item("uninitialized_memory", config)?;
+        let reads = PyList::empty_bound(py);
+        for read in &vm.uninit_reads {
+            let d = PyDict::new_bound(py);
+            d.set_item("map", &*read.map)?;
+            d.set_item("address", read.address)?;
+            d.set_item("value", read.value)?;
+            d.set_item("pc", read.pc)?;
+            d.set_item("source", read.source.as_str())?;
+            reads.append(d)?;
+        }
+        result.set_item("uninitialized_reads", reads)?;
+    }
     if vm.is_model_semantics() {
         result.set_item("model_semantics", true)?;
         // Entry cells the run fixed at a load: [map, address, width, value].
@@ -720,7 +744,7 @@ fn execute(
 /// PyO3 AST lowering and removes per-input Environment construction and dict
 /// handoff.
 #[pyfunction]
-#[pyo3(signature = (compiled, native_meta, program_inputs, raw_log_path, extra_data=None, log_read=true, no_trace=false, return_memory_summary=true, quiet=true, max_steps=0, return_scalar_summary=false, return_raw_memory=false, return_block_sequence=true, raw_memory_maps=None, return_coverage=true, check_verifier_assumes=false, audit=false, model_semantics=false, entry_cells=None))]
+#[pyo3(signature = (compiled, native_meta, program_inputs, raw_log_path, extra_data=None, log_read=true, no_trace=false, return_memory_summary=true, quiet=true, max_steps=0, return_scalar_summary=false, return_raw_memory=false, return_block_sequence=true, raw_memory_maps=None, return_coverage=true, check_verifier_assumes=false, audit=false, model_semantics=false, entry_cells=None, uninitialized_policy=None, uninitialized_seed=None, uninitialized_overlay=None))]
 fn execute_inputs(
     py: Python<'_>,
     compiled: &Bound<'_, PyAny>,
@@ -742,6 +766,9 @@ fn execute_inputs(
     audit: bool,
     model_semantics: bool,
     entry_cells: Option<Vec<(String, i64, i64)>>,
+    uninitialized_policy: Option<String>,
+    uninitialized_seed: Option<u64>,
+    uninitialized_overlay: Option<Vec<(String, i64, i64)>>,
 ) -> PyResult<PyObject> {
     let wrapper: PyRef<'_, CompiledProgramWrapper> = compiled.extract()?;
     let program = &wrapper.inner;
@@ -779,6 +806,44 @@ fn execute_inputs(
         }
         None => Vec::new(),
     };
+    // Initial contents of never-written memory cells.  Policy `zero` (the
+    // default) without an overlay is the historical behaviour (they read 0,
+    // nothing is configured or recorded); `random` needs a seed; an overlay
+    // (even an empty one) configures the run and records its reads.
+    let random_seed = match (uninitialized_policy.as_deref().unwrap_or("zero"), uninitialized_seed) {
+        ("zero", None) => None,
+        ("zero", Some(_)) => {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "uninitialized_seed applies only to uninitialized_policy='random'",
+            ))
+        }
+        ("random", Some(seed)) => Some(seed),
+        ("random", None) => {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "uninitialized_policy='random' requires uninitialized_seed",
+            ))
+        }
+        (other, _) => {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "uninitialized_policy must be 'zero' or 'random', got {other:?}"
+            )))
+        }
+    };
+    let uninit_overlay = match uninitialized_overlay.as_ref() {
+        Some(cells) => {
+            let mut out = Vec::with_capacity(cells.len());
+            for (name, address, value) in cells {
+                let Some(vid) = program.lookup_var(name) else {
+                    return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                        "uninitialized_overlay names {name}, which is not a program variable"
+                    )));
+                };
+                out.push((vid, *address, *value));
+            }
+            Some(out)
+        }
+        None => None,
+    };
 
     if !no_trace {
         attach_raw_log(program, &mut vm, &raw_log_path)?;
@@ -792,6 +857,12 @@ fn execute_inputs(
         program_inputs,
         extra_data,
     )?;
+    // Never-written cells' initial contents: after the inputs (a cell they
+    // initialize is not never-written), before the entry images are taken.
+    if random_seed.is_some() || uninit_overlay.is_some() {
+        vm.configure_uninitialized_memory(random_seed, uninit_overlay.as_deref().unwrap_or(&[]))
+            .map_err(pyo3::exceptions::PyValueError::new_err)?;
+    }
     // Model semantics: the installed cells are the entry image; the overlay
     // cells are fixed entry cells of the entry state.
     vm.begin_model_semantics(&overlay)

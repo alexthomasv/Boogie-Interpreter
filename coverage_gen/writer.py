@@ -38,6 +38,13 @@ def write_input_file(program_inputs: ProgramInputs, params_line: str = "") -> st
     if program_inputs.extra_data:
         lines.append(f"// @extra_data 0x{program_inputs.extra_data.hex()}")
 
+    uninitialized = program_inputs.uninitialized_memory
+    if uninitialized is not None:
+        lines.append(f"// @uninitialized_policy {uninitialized.policy}"
+                     + ("" if uninitialized.seed is None else f" {uninitialized.seed}"))
+        for map_name, address, value in uninitialized.overlay:
+            lines.append(f"// @uninitialized {map_name}[{address}] = {value}")
+
     lines.append("")
 
     public = [(n, v) for n, v in program_inputs.variables.items() if not v.private]

@@ -929,6 +929,14 @@ def run_native(program, program_inputs, input_name, raw_log_path, *,
     records whose cell does not hold the program value) and
     ``unmodelled_evals`` (``is_external``: evaluations of ``$isExternal``,
     which the interpreter reads as 0 and the verifier's encoding as true).
+
+    ``program_inputs.uninitialized_memory`` (``UninitializedMemory``) gives
+    never-written memory cells their initial values (an overlay, else the
+    seeded random policy, else 0); such a result also carries
+    ``uninitialized_memory`` (the configuration) and ``uninitialized_reads``
+    (``{map, address, value, pc, source}`` of each never-written cell the
+    run read, first read only).  ``None`` (the default): such a cell reads 0
+    and the native call is the historical one.
     """
     from interpreter.utils.inputs import ProgramInputs
 
@@ -963,6 +971,11 @@ def run_native(program, program_inputs, input_name, raw_log_path, *,
     else:
         compiled = prepared.compiled
 
+    uninitialized = getattr(program_inputs, "uninitialized_memory", None)
+    # Only an input that states initial contents passes them: the default
+    # call is unchanged (and a native module without them refuses one).
+    uninitialized_kwargs = ({} if uninitialized is None
+                            else uninitialized.native_kwargs())
     env_updates = debug.native_env()
     old_env = {key: os.environ.get(key) for key in env_updates}
     try:
@@ -988,6 +1001,7 @@ def run_native(program, program_inputs, input_name, raw_log_path, *,
             model_semantics=model_semantics,
             entry_cells=(None if entry_cells is None else
                          [(str(m), int(a), int(v)) for m, a, v in entry_cells]),
+            **uninitialized_kwargs,
         )
     finally:
         for key, old in old_env.items():

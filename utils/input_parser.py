@@ -120,6 +120,54 @@ _FIELD_RE = re.compile(
 # @params directive
 _PARAMS_RE = re.compile(r'^//\s*@params\s+(.+)$')
 _EXTRA_DATA_RE = re.compile(r'^//\s*@extra_data\s+(.+)$')
+# Never-written memory cells (``inputs.UninitializedMemory``):
+#   // @uninitialized_policy zero | random <seed>
+#   // @uninitialized <map>[<address>] = <value>
+# A line that starts ``// @uninitialized`` and is neither is an error (a
+# misspelled overlay must not run as zeros).
+_UNINIT_ANY_RE = re.compile(r'^//\s*@uninitialized')
+_INT = r'[+-]?(?:0[xX][0-9a-fA-F]+|[0-9]+)'
+_UNINIT_POLICY_RE = re.compile(
+    r'^//\s*@uninitialized_policy\s+(zero|random)(?:\s+(' + _INT + r'))?\s*$')
+_UNINIT_CELL_RE = re.compile(
+    r'^//\s*@uninitialized\s+([\w.$]+)\s*\[\s*(' + _INT + r')\s*\]\s*=\s*('
+    + _INT + r')\s*;?\s*$')
+
+
+def _parse_uninitialized(lines):
+    """The ``UninitializedMemory`` the directives of ``lines`` state, or None
+    when there is none."""
+    from interpreter.utils.inputs import UninitializedMemory
+
+    policy = None
+    rows = []
+    for line in lines:
+        stripped = line.strip()
+        if not _UNINIT_ANY_RE.match(stripped):
+            continue
+        m = _UNINIT_POLICY_RE.match(stripped)
+        if m:
+            if policy is not None:
+                raise ValueError("more than one @uninitialized_policy directive")
+            name, seed = m.group(1), m.group(2)
+            if name == "zero" and seed is not None:
+                raise ValueError("@uninitialized_policy zero takes no seed")
+            if name == "random" and seed is None:
+                raise ValueError("@uninitialized_policy random needs a seed")
+            policy = (name, None if seed is None else int(seed, 0))
+            continue
+        m = _UNINIT_CELL_RE.match(stripped)
+        if m:
+            rows.append((m.group(1), int(m.group(2), 0), int(m.group(3), 0)))
+            continue
+        raise ValueError(
+            f"malformed uninitialized-memory directive {stripped!r} (expected "
+            "'// @uninitialized_policy zero|random <seed>' or "
+            "'// @uninitialized <map>[<address>] = <value>')")
+    if policy is None and not rows:
+        return None
+    name, seed = policy or ("zero", None)
+    return UninitializedMemory(policy=name, seed=seed, overlay=tuple(rows))
 
 
 def parse_input_file(path, field_sizes=None):
@@ -296,7 +344,8 @@ def parse_input_text(text, field_sizes=None):
         # Unknown line — skip
         i += 1
 
-    return ProgramInputs(variables=variables, extra_data=extra_data)
+    return ProgramInputs(variables=variables, extra_data=extra_data,
+                         uninitialized_memory=_parse_uninitialized(lines))
 
 
 # ---------------------------------------------------------------------------

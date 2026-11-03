@@ -63,6 +63,33 @@ The anti-drift tripwire between the interpreter and the cvc5 model is
 `tests/differential/test_smt_kernel_diff.py` (both lanes must be 100% green;
 future divergences get pinned in its `INT_LANE_DRIFT` as strict xfails).
 
+## Never-written memory cells
+
+In the Boogie model a memory map's entry contents are unconstrained: a cell no
+input, static or store initialized holds an arbitrary value that every read
+before the first write observes.  By default the VM reads such a cell as 0
+(unchanged behaviour; the corpus and its traces are identical).  An input may
+give them initial values (`ProgramInputs.uninitialized_memory`,
+`utils/inputs.py::UninitializedMemory`; in an `.input` file):
+
+```
+// @uninitialized_policy random 12345          (or: zero)
+// @uninitialized $M.0.shadow[1300] = 2200
+```
+
+A never-written cell then reads its overlay value, else (policy `random`) the
+seeded random element value of `(seed, map, cell)`, else 0, and is fixed at
+that value from its first read (copies of the map read the same values).  In
+byte-level interpreter memory an overlay value must fit the element width; in
+model memory (`model_semantics`, integer encoding) an overlay cell is the
+model's entry cell `M[p]`, any integer.  An overlay cell the inputs already
+initialize is an error.  The result carries `uninitialized_memory` (the
+configuration) and `uninitialized_reads` (`map`, `address`, `value`,
+first-read `pc`, `source`).  In a traced run the overlay cells are entry cells
+of the recorded entry state (`N`); a nonzero random-policy value is recorded
+`X` at its first read (re-running with the reported reads as an overlay makes
+them entry cells).
+
 ## Usage
 
 ```bash

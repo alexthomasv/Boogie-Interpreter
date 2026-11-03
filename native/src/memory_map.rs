@@ -17,11 +17,131 @@ use std::sync::Arc;
 /// export_memory_maps, the quantified memset/memcpy preserve ops), so
 /// "initialized" is tracked per slot — never inferred from value != 0 or
 /// page presence. Invariant: a slot whose init bit is clear holds data 0,
-/// so reads (which return 0 for uninitialized addresses) never need the
-/// bitmap.
+/// so reads of a map without initial contents (which return 0 for
+/// uninitialized addresses) never need the bitmap; a map with initial
+/// contents consults it to read a never-written cell's initial value.
+///
+/// Never-written cells.  In the Boogie model a map's entry contents are
+/// unconstrained: a cell no input, static or store initialized holds an
+/// arbitrary value that every read before the first write observes.  By
+/// default (`initial: None`) such a cell reads 0, exactly the historical
+/// behaviour.  With `initial: Some(..)` (`InitialContents`) it reads its
+/// initial value instead: an explicit overlay value, else the seeded random
+/// value of `(origin, cell)`, else 0.  The value is a pure function of the
+/// source and the cell, so every read of the cell before its first write
+/// (through this map or any copy of it) sees the same value.
 pub const PAGE_SHIFT: u32 = 9;
 pub const PAGE_SIZE: usize = 1 << PAGE_SHIFT; // 512 i64 slots / 4 KiB data
 const INIT_WORDS: usize = PAGE_SIZE / 64;
+
+/// Where a never-written cell's initial value came from
+/// (`InitialContents::value`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InitialSource {
+    /// The input's explicit per-map overlay.
+    Overlay,
+    /// The seeded random policy.
+    Random,
+    /// The zero policy (a cell the overlay does not name).
+    Zero,
+}
+
+impl InitialSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            InitialSource::Overlay => "overlay",
+            InitialSource::Random => "random",
+            InitialSource::Zero => "zero",
+        }
+    }
+}
+
+/// The initial contents of one entry map's never-written cells.  Shared
+/// (`Arc`) by the map, every copy of it and every map a preserve-merge from
+/// it adopts it into, so all of them read the same initial values.
+#[derive(Debug, PartialEq, Eq)]
+pub struct InitialContents {
+    /// The entry map whose initial contents these are (its variable name).
+    pub origin: Arc<str>,
+    /// Explicit initial values, by cell address (already reduced by the
+    /// map's index mask, values within the map's element width).
+    pub overlay: FxHashMap<i64, i64>,
+    /// `Some(seed)`: a cell the overlay does not name reads the seeded
+    /// random value of `(seed, origin, cell)`; `None`: it reads 0.
+    pub random_seed: Option<u64>,
+    /// Bits of a random value (the map's element width, at most 64).
+    value_bits: u8,
+    /// `fnv1a(origin)`, mixed into every random value.
+    origin_hash: u64,
+}
+
+#[inline]
+fn splitmix64(mut z: u64) -> u64 {
+    z = z.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+fn fnv1a(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xCBF2_9CE4_8422_2325;
+    for b in bytes {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01B3);
+    }
+    h
+}
+
+impl InitialContents {
+    pub fn new(
+        origin: &str,
+        overlay: FxHashMap<i64, i64>,
+        random_seed: Option<u64>,
+        element_bit_width: u8,
+    ) -> Self {
+        InitialContents {
+            origin: Arc::from(origin),
+            overlay,
+            random_seed,
+            value_bits: element_bit_width.min(64),
+            origin_hash: fnv1a(origin.as_bytes()),
+        }
+    }
+
+    /// The initial value of never-written cell `cell` and its source.
+    #[inline]
+    pub fn value(&self, cell: i64) -> (i64, InitialSource) {
+        if let Some(&v) = self.overlay.get(&cell) {
+            return (v, InitialSource::Overlay);
+        }
+        match self.random_seed {
+            Some(seed) => {
+                let r = splitmix64(
+                    seed ^ splitmix64(self.origin_hash ^ splitmix64(cell as u64)),
+                );
+                let v = if self.value_bits >= 64 {
+                    r as i64
+                } else {
+                    (r & ((1u64 << self.value_bits) - 1)) as i64
+                };
+                (v, InitialSource::Random)
+            }
+            None => (0, InitialSource::Zero),
+        }
+    }
+
+    /// Whether every cell the overlay does not name reads the same value in
+    /// `self` and `other` (both zero, or both the same random function).
+    fn same_unnamed_cells(&self, other: &Self) -> bool {
+        match (self.random_seed, other.random_seed) {
+            (None, None) => true,
+            (Some(a), Some(b)) => {
+                a == b && self.origin == other.origin && self.value_bits == other.value_bits
+            }
+            _ => false,
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct Page {
@@ -79,6 +199,8 @@ pub struct MemoryMap {
     pub element_bit_width: u8,
     index_mask: i64,
     element_mask: i64,
+    /// Initial contents of never-written cells (`None`: they read 0).
+    initial: Option<Arc<InitialContents>>,
 }
 
 impl MemoryMap {
@@ -102,6 +224,39 @@ impl MemoryMap {
             element_bit_width,
             index_mask,
             element_mask,
+            initial: None,
+        }
+    }
+
+    /// The initial contents of this map's never-written cells (`None`: 0).
+    #[inline]
+    pub fn initial(&self) -> Option<&Arc<InitialContents>> {
+        self.initial.as_ref()
+    }
+
+    /// Set (or, with `None`, drop) the initial contents of this map's
+    /// never-written cells.
+    pub fn set_initial(&mut self, initial: Option<Arc<InitialContents>>) {
+        self.initial = initial;
+    }
+
+    /// Whether cell `addr` was written (by an input, a static or a store).
+    #[inline]
+    pub fn is_initialized(&self, addr: i64) -> bool {
+        let addr = addr & self.index_mask;
+        match self.pages.get(&page_key(addr)) {
+            Some(page) => page.is_init(page_slot(addr)),
+            None => false,
+        }
+    }
+
+    /// The value a never-written cell `addr` reads (0 without initial
+    /// contents).
+    #[inline]
+    fn uninit_value(&self, addr: i64) -> i64 {
+        match &self.initial {
+            None => 0,
+            Some(initial) => initial.value(addr).0 & self.element_mask,
         }
     }
 
@@ -116,8 +271,16 @@ impl MemoryMap {
     pub fn get(&self, addr: i64) -> i64 {
         let addr = addr & self.index_mask;
         match self.pages.get(&page_key(addr)) {
-            Some(page) => page.data[page_slot(addr)],
-            None => 0,
+            Some(page) => {
+                let slot = page_slot(addr);
+                if self.initial.is_none() || page.is_init(slot) {
+                    page.data[slot]
+                } else {
+                    self.uninit_value(addr)
+                }
+            }
+            None if self.initial.is_none() => 0,
+            None => self.uninit_value(addr),
         }
     }
 
@@ -146,8 +309,11 @@ impl MemoryMap {
         }
     }
 
+    /// Every cell reads 0 from now on (a havocked or released map: the run
+    /// chooses 0 for its unconstrained contents).
     pub fn clear(&mut self) {
         self.pages = FxHashMap::default();
+        self.initial = None;
     }
 
     /// O(pages) copy: the page table is cloned, while pages remain shared until
@@ -162,6 +328,7 @@ impl MemoryMap {
             element_bit_width: self.element_bit_width,
             index_mask: self.index_mask,
             element_mask: self.element_mask,
+            initial: self.initial.clone(),
         }
     }
 
@@ -195,11 +362,38 @@ impl MemoryMap {
             "map equality requires identical index and element widths"
         );
 
-        self.iter_init()
-            .all(|(addr, value)| value == 0 || other.get(addr) == value)
-            && other
+        if self.initial.is_none() && other.initial.is_none() {
+            return self
                 .iter_init()
-                .all(|(addr, value)| value == 0 || self.get(addr) == value)
+                .all(|(addr, value)| value == 0 || other.get(addr) == value)
+                && other
+                    .iter_init()
+                    .all(|(addr, value)| value == 0 || self.get(addr) == value);
+        }
+        // Initial contents: the cells neither map's initialized set or
+        // overlay names read the zero or random function of each side, so
+        // the maps are equal there iff those functions are; every named
+        // cell is compared by value.
+        let unnamed_equal = match (&self.initial, &other.initial) {
+            (Some(a), Some(b)) => a.same_unnamed_cells(b),
+            (Some(a), None) | (None, Some(a)) => a.random_seed.is_none(),
+            (None, None) => true,
+        };
+        if !unnamed_equal {
+            return false;
+        }
+        let overlay_cells = |m: &Self| -> Vec<i64> {
+            m.initial
+                .as_ref()
+                .map(|i| i.overlay.keys().copied().collect())
+                .unwrap_or_default()
+        };
+        self.iter_init()
+            .map(|(addr, _)| addr)
+            .chain(other.iter_init().map(|(addr, _)| addr))
+            .chain(overlay_cells(self))
+            .chain(overlay_cells(other))
+            .all(|addr| self.get(addr) == other.get(addr))
     }
 
     /// Number of initialized slots.
@@ -223,7 +417,10 @@ impl MemoryMap {
     /// composed into one i64. Fast path: all slots in one page → one lookup.
     pub fn load_wide(&self, base: i64, count: u32, elem_bits: u32) -> i64 {
         let count_i = count as i64;
-        if self.range_unwrapped(base, count_i) && page_key(base) == page_key(base + count_i - 1) {
+        if self.initial.is_none()
+            && self.range_unwrapped(base, count_i)
+            && page_key(base) == page_key(base + count_i - 1)
+        {
             let slot = page_slot(base);
             match self.pages.get(&page_key(base)) {
                 Some(page) => {
@@ -386,6 +583,13 @@ impl MemoryMap {
         }
         // Match the old sparse implementation's guard.
         if src.checked_add(len).is_none() || dst.checked_add(len).is_none() {
+            return;
+        }
+        if self.initial.is_some() {
+            // A never-written source cell holds its initial value, which the
+            // destination cell (another address) would not read: copy every
+            // value, as the model's memmove does.
+            self.move_range_all_init(src, dst, len);
             return;
         }
         let gathered: Vec<(i64, i64, bool)> = (0..len)
@@ -817,5 +1021,128 @@ mod tests {
             m.load_wide(254, 4, 8),
             (0..4i64).fold(0i64, |acc, i| acc | (model.get(254 + i) << (i * 8)))
         );
+    }
+
+    fn with_initial(name: &str, overlay: &[(i64, i64)], seed: Option<u64>) -> MemoryMap {
+        let mut m = MemoryMap::new(name.into(), 64, 8);
+        let overlay: FxHashMap<i64, i64> = overlay.iter().copied().collect();
+        m.set_initial(Some(Arc::new(InitialContents::new(name, overlay, seed, 8))));
+        m
+    }
+
+    #[test]
+    fn zero_default_reads_zero_and_has_no_initial_contents() {
+        let mut m = MemoryMap::new("$M.0".into(), 64, 8);
+        assert!(m.initial().is_none());
+        assert_eq!(m.get(1_300), 0);
+        assert_eq!(m.load_wide(1_300, 2, 8), 0);
+        m.set(5, 0);
+        assert_eq!(m.get(5), 0);
+        assert!(m.is_initialized(5));
+        assert!(!m.is_initialized(1_300));
+    }
+
+    #[test]
+    fn overlay_cell_reads_its_value_and_other_cells_read_zero() {
+        let m = with_initial("$M.0.shadow", &[(1_300, 0x98), (1_301, 0x08)], None);
+        assert_eq!(m.get(1_300), 0x98);
+        assert_eq!(m.get(1_301), 0x08);
+        assert_eq!(m.get(1_302), 0);
+        // a wide load composes the overlay bytes (little-endian)
+        assert_eq!(m.load_wide(1_300, 2, 8), 2_200);
+        // the overlay does not initialize the cell
+        assert!(!m.is_initialized(1_300));
+        assert!(m.iter_init().next().is_none());
+        let initial = m.initial().unwrap();
+        assert_eq!(initial.value(1_300), (0x98, InitialSource::Overlay));
+        assert_eq!(initial.value(7), (0, InitialSource::Zero));
+    }
+
+    #[test]
+    fn write_then_read_ignores_the_overlay() {
+        let mut m = with_initial("$M.0", &[(1_300, 0x98)], Some(3));
+        m.set(1_300, 0x11);
+        assert_eq!(m.get(1_300), 0x11);
+        m.store_wide(1_400, 2, 8, 0x0201);
+        assert_eq!(m.load_wide(1_400, 2, 8), 0x0201);
+        // a page with some written slots still serves initial values for the rest
+        assert_eq!(m.get(1_301), m.initial().unwrap().value(1_301).0);
+    }
+
+    #[test]
+    fn random_initial_values_are_memoized_deterministic_by_seed_and_in_width() {
+        let a = with_initial("$M.0", &[], Some(42));
+        let b = with_initial("$M.0", &[], Some(42));
+        let c = with_initial("$M.0", &[], Some(43));
+        let d = with_initial("$M.0.shadow", &[], Some(42));
+        let cells: Vec<i64> = (-600..2_000).collect();
+        // every read of a never-written cell sees the same value
+        for &cell in &cells {
+            assert_eq!(a.get(cell), a.get(cell));
+            assert_eq!(a.get(cell), b.get(cell), "same seed and map: same value");
+            assert!((0..256).contains(&a.get(cell)), "an 8-bit cell value");
+            assert_eq!(a.initial().unwrap().value(cell).1, InitialSource::Random);
+        }
+        assert!(cells.iter().any(|&x| a.get(x) != c.get(x)), "another seed differs");
+        assert!(cells.iter().any(|&x| a.get(x) != d.get(x)), "another map differs");
+        assert!(cells.iter().any(|&x| a.get(x) != 0), "not all zero");
+        // the overlay wins over the random policy
+        let e = with_initial("$M.0", &[(9, 7)], Some(42));
+        assert_eq!(e.get(9), 7);
+        assert_eq!(e.get(10), a.get(10));
+        // a 64-bit element map takes full-width random values
+        let mut w = MemoryMap::new("$M.1".into(), 64, 64);
+        w.set_initial(Some(Arc::new(InitialContents::new("$M.1", FxHashMap::default(), Some(1), 64))));
+        assert!((0..64).any(|x| !(0..256).contains(&w.get(x))));
+    }
+
+    #[test]
+    fn copies_share_initial_contents_and_clear_drops_them() {
+        let m = with_initial("$M.0", &[(3, 0x55)], Some(9));
+        let mut copy = m.copy_with_name("$M.1".into());
+        assert_eq!(copy.get(3), 0x55);
+        assert_eq!(copy.get(4), m.get(4));
+        copy.clear();
+        assert_eq!(copy.get(3), 0);
+        assert_eq!(copy.get(4), 0);
+        assert!(copy.initial().is_none());
+    }
+
+    #[test]
+    fn move_range_with_initial_contents_copies_initial_values() {
+        let mut m = with_initial("$M.0", &[(100, 0x5a)], None);
+        m.set(101, 0x6b);
+        m.move_range(100, 200, 3);
+        assert_eq!((m.get(200), m.get(201), m.get(202)), (0x5a, 0x6b, 0));
+        assert!(m.is_initialized(200) && m.is_initialized(202));
+        // without initial contents the init set is preserved (historical)
+        let mut z = MemoryMap::new("$M.0".into(), 64, 8);
+        z.set(101, 0x6b);
+        z.move_range(100, 200, 3);
+        assert!(!z.is_initialized(200) && z.is_initialized(201));
+    }
+
+    #[test]
+    fn copy_range_values_reads_initial_values_of_the_source() {
+        let src = with_initial("$M.0", &[(100, 0x5a)], None);
+        let mut dst = MemoryMap::new("$M.1".into(), 64, 8);
+        dst.copy_range_values(&src, 100, 200, 2);
+        assert_eq!((dst.get(200), dst.get(201)), (0x5a, 0));
+    }
+
+    #[test]
+    fn extensional_equality_compares_initial_contents() {
+        let a = with_initial("$M.0", &[(3, 0x55)], None);
+        let b = a.copy_with_name("$M.1".into());
+        assert!(a.extensional_eq(&b));
+        let mut c = MemoryMap::new("$M.2".into(), 64, 8);
+        assert!(!a.extensional_eq(&c), "overlay cell 3 differs from 0");
+        c.set(3, 0x55);
+        assert!(a.extensional_eq(&c) && c.extensional_eq(&a));
+        let r = with_initial("$M.0", &[], Some(5));
+        let z = MemoryMap::new("$M.0".into(), 64, 8);
+        assert!(!r.extensional_eq(&z), "random contents are not all zero");
+        assert!(r.extensional_eq(&r.copy_with_name("$M.3".into())));
+        assert!(!r.extensional_eq(&with_initial("$M.0", &[], Some(6))));
     }
 }
