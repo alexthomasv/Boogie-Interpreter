@@ -9,6 +9,8 @@ rehydrated into another solver instance.
 from __future__ import annotations
 
 import hashlib
+import os
+import threading
 import time
 from collections.abc import MutableMapping
 from dataclasses import dataclass
@@ -514,6 +516,22 @@ serialize_cvc5_term.cache_clear = _serialize_cvc5_term_cached.cache_clear  # typ
 serialize_cvc5_term.cache_info = _serialize_cvc5_term_cached.cache_info  # type: ignore[attr-defined]
 
 
+# A cachetools LRU hit updates recency. A concurrent eviction between its
+# lookup and update can leave a key in the ordering with no backing value,
+# breaking a later insertion. Protect both reads and writes. Keep locks out
+# of checkpointed state and leave solver work and callbacks outside the lock.
+_TERM_CACHE_LOCK = threading.RLock()
+
+
+def _reset_term_cache_lock():
+    global _TERM_CACHE_LOCK
+    _TERM_CACHE_LOCK = threading.RLock()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_term_cache_lock)
+
+
 def _ensure_term_cache(state_cache):
     # Solver-identity guard: cached Terms belong to the solver (term manager)
     # that built them. Handing a stale-manager Term to a new solver is the
@@ -687,7 +705,6 @@ def deserialize_cvc5_term(
     _SERDE_STATS["deserialize_calls"] += 1
     _SERDE_STATS["deserialize_nodes"] += len(root_term.nodes)
     t0 = time.perf_counter()
-    global_cache = _ensure_term_cache(state_cache)
     try:
         cache_keys = _subterm_cache_keys(root_term)
     except Cvc5SerdeError as exc:
@@ -696,11 +713,14 @@ def deserialize_cvc5_term(
             f"root={root_term.root} nodes={len(root_term.nodes)}"
         ) from exc
     root_cache_key = cache_keys[root_term.root]
-    if root_cache_key in global_cache:
+    with _TERM_CACHE_LOCK:
+        global_cache = _ensure_term_cache(state_cache)
+        root_hit = global_cache.get(root_cache_key)
+    if root_hit is not None:
         _SERDE_STATS["deserialize_cache_hits"] += 1
         _SERDE_STATS["deserialize_root_cache_hits"] += 1
         _SERDE_STATS["deserialize_ms"] += (time.perf_counter() - t0) * 1000
-        return global_cache[root_cache_key]
+        return root_hit
     _SERDE_STATS["deserialize_cache_misses"] += 1
 
     solver = state_cache.solver
@@ -709,7 +729,8 @@ def deserialize_cvc5_term(
     for idx, node in enumerate(root_term.nodes):
         subterm = root_term.with_root(idx)
         cache_key = cache_keys[idx]
-        cached = global_cache.get(cache_key)
+        with _TERM_CACHE_LOCK:
+            cached = global_cache.get(cache_key)
         if cached is not None:
             if node.kind == "CONSTANT" and not _free_const_matches_node(
                     cached, node):
@@ -768,9 +789,10 @@ def deserialize_cvc5_term(
                 f"{idx}: kind={node.kind} sort={node.sort} children={node.children}"
             ) from exc
 
-    for idx, term in rebuilt.items():
-        global_cache[cache_keys[idx]] = term
-        _SERDE_STATS["deserialize_cache_writes"] += 1
+    with _TERM_CACHE_LOCK:
+        for idx, term in rebuilt.items():
+            global_cache[cache_keys[idx]] = term
+            _SERDE_STATS["deserialize_cache_writes"] += 1
     _SERDE_STATS["deserialize_ms"] += (time.perf_counter() - t0) * 1000
     return memo[root_term.root]
 
